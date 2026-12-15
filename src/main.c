@@ -48,11 +48,15 @@
 
 // ── Global state ──────────────────────────────────────────────────────────────
 
-// g_should_exit: set by SDL_QUIT (Home button) or SIGTERM — fully exit, no reconnect
+// g_should_exit: set by SIGTERM — fully exit, no reconnect
 // g_session_ended: set by CHIAKI_EVENT_QUIT — session finished, check reason for reconnect
 static volatile bool g_should_exit   = false;
 static volatile bool g_session_ended = false;
+static volatile bool g_connected     = false;  // CHIAKI_EVENT_CONNECTED seen this session
+static volatile bool g_pin_requested = false;  // console asked for its login passcode
+static volatile bool g_pin_incorrect = false;  // ... after a wrong one
 static volatile ChiakiQuitReason g_quit_reason = CHIAKI_QUIT_REASON_NONE;
+static char g_quit_reason_str[128];             // copy: the session frees its own at fini
 static volatile bool g_ps5_sleeping  = false;  // PS5 initiated Rest Mode
 
 static ChiakiSession  g_session;
@@ -158,12 +162,16 @@ static void session_event_cb(ChiakiEvent *event, void *user)
     case CHIAKI_EVENT_CONNECTED:
         app_log_always("[APP] Connected to PS5, Remote Play protocol (Takion) version %u\n",
                        chiaki_session_get_takion_version(&g_session));
+        g_connected = true;
         mic_session_connected(g_mic);
         break;
     case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
-        app_log("[APP] PIN requested — register first using chiaki-ng on PC\n");
-        chiaki_session_set_login_pin(&g_session,
-            (const uint8_t *)"0000", 4);
+        // The console wants its user's login passcode. This runs on the session
+        // thread with the session locked, so only record it; the event loop acts.
+        app_log_always("[APP] Console requested its login passcode%s\n",
+                       event->login_pin_request.pin_incorrect ? " again (incorrect)" : "");
+        g_pin_incorrect = event->login_pin_request.pin_incorrect;
+        g_pin_requested = true;
         break;
     case CHIAKI_EVENT_RUMBLE:
         input_set_rumble(g_input_ctx, event->rumble.left, event->rumble.right);
@@ -197,20 +205,20 @@ static void session_event_cb(ChiakiEvent *event, void *user)
                 chiaki_quit_reason_string(event->quit.reason),
                 event->quit.reason_str ? event->quit.reason_str : "(none)");
         g_quit_reason  = event->quit.reason;
-        g_session_ended = true;
+        snprintf(g_quit_reason_str, sizeof(g_quit_reason_str), "%s",
+                 event->quit.reason_str ? event->quit.reason_str : "");
         // Detect PS5 Rest Mode via reason_str (no dedicated enum in this chiaki-ng version).
         // When the PS5 enters Rest Mode mid-stream it sends "Server shutting down".
-        // Set flags so the event loop exits and we do not reconnect.
+        // We do not reconnect then.
         if (event->quit.reason_str &&
             (strstr(event->quit.reason_str, "sleep") ||
              strstr(event->quit.reason_str, "standby") ||
              strstr(event->quit.reason_str, "shutting down")))
         {
-            app_log("[APP] PS5 entered Rest Mode (%s) -- exiting\n",
-                    event->quit.reason_str);
+            app_log("[APP] PS5 entered Rest Mode (%s)\n", event->quit.reason_str);
             g_ps5_sleeping = true;
-            g_should_exit  = true;
         }
+        g_session_ended = true;
         break;
     default:
         break;
@@ -231,16 +239,22 @@ static void sig_handler(int sig)
 
 static void do_wakeup(AppConfig *cfg, ChiakiLog *log)
 {
-    uint8_t account_id[8];
-    size_t decoded_len = sizeof(account_id);
-    if (chiaki_base64_decode(cfg->psn_account_id_b64,
-                             strlen(cfg->psn_account_id_b64),
-                             account_id, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    // The wakeup credential is the registration key: up to 8 hex digits as
+    // ASCII, NUL-padded to 16 bytes (as chiaki-ng's DiscoveryManager reads it).
+    char regist_key[CHIAKI_SESSION_AUTH_SIZE + 1] = {0};
+    size_t decoded_len = CHIAKI_SESSION_AUTH_SIZE;
+    char *end = NULL;
+    uint64_t credential = 0;
+    if (chiaki_base64_decode(cfg->registered_key_b64,
+                             strlen(cfg->registered_key_b64),
+                             (uint8_t *)regist_key, &decoded_len) == CHIAKI_ERR_SUCCESS
+        && strlen(regist_key) >= 1 && strlen(regist_key) <= 8)
+        credential = strtoull(regist_key, &end, 16);
+    if (!end || *end)
     {
-        app_log_always("[WAKEUP] Failed to decode psn_account_id — check config\n");
+        app_log_always("[WAKEUP] registered_key is not usable for wakeup — check config\n");
         return;
     }
-    uint64_t credential = *(uint64_t *)account_id;
 
     // Send unicast to the PS5's IP address.
     app_log("[WAKEUP] Sending packet (unicast) to %s\n", cfg->host);
@@ -958,27 +972,768 @@ static const char *detect_webos_ss4s_module(void)
     return "ndl-webos5";
 }
 
-// ── Reconnect decision ────────────────────────────────────────────────────────
-// Returns true if the session should be retried based on the quit reason.
-// We reconnect on transient network errors, not on deliberate user/PS5 quits.
-static bool should_reconnect(ChiakiQuitReason reason)
+// ── Reconnect policy ──────────────────────────────────────────────────────────
+// A lost stream is retried through the same path as Connect. Attempts that end
+// before the console accepts the stream count towards the limit; a stream that
+// connected resets the count, so each new drop gets the full set of attempts.
+#define RECONNECT_MAX_ATTEMPTS 5
+static const Uint32 reconnect_backoff_ms[] = { 2000, 4000, 8000, 16000 };
+
+// Returns NULL if the session should be retried, else the reason to show.
+static const char *quit_reason_final(ChiakiQuitReason reason, const char *reason_str)
 {
+    if (g_ps5_sleeping)
+        return "The console went to rest mode.";
     switch (reason) {
-    // These are deliberate stops — don't reconnect.
     case CHIAKI_QUIT_REASON_STOPPED:
-        return false;
-
-
-    // PS5 kicked us because another client connected (or session was stolen).
-    // Reconnecting immediately would loop forever; exit cleanly.
+        return "The stream was stopped.";
+    case CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN:
+        return "The console went to rest mode.";
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE:
+        return "The console is in use by another Remote Play device.";
+    case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH:
+        return "The console's Remote Play version is not supported.";
+    case CHIAKI_QUIT_REASON_PSN_REGIST_FAILED:
+        return "Registration failed. Register the console again.";
     case CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN:
-        app_log("[APP] PS5 requested session end (another client may have connected)\n");
-        return false;
-
-    // Network / stream errors — worth a retry, unless PS5 went to Rest Mode.
+        // With a reason the console answered and refused; without one the
+        // request did not reach it, which is worth another try.
+        if (!reason_str[0])
+            return NULL;
+        static char refused[160];
+        snprintf(refused, sizeof(refused), "Console refused: %s", reason_str);
+        return refused;
     default:
-        return !g_ps5_sleeping;
+        return NULL;
     }
+}
+
+// ── User input while not streaming ───────────────────────────────────────────
+
+typedef enum {
+    USER_NONE,
+    USER_CANCEL,   // Back: stop connecting, return to the launcher
+    USER_EXIT,     // Home or SIGTERM: close the app
+} UserAction;
+
+static bool is_back_key(SDL_Keycode k)
+{
+    return k == (SDL_Keycode)1073742094 /* WEBOS_KEY_BACK */ || k == SDLK_ESCAPE;
+}
+
+static UserAction poll_user_action(void)
+{
+    SDL_Event ev;
+    UserAction action = USER_NONE;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_QUIT)
+            action = USER_EXIT;
+        else if (ev.type == SDL_KEYDOWN && is_back_key(ev.key.keysym.sym) && action == USER_NONE)
+            action = USER_CANCEL;
+    }
+    return g_should_exit ? USER_EXIT : action;
+}
+
+// Show a status screen for ms milliseconds, or until the user cancels.
+static UserAction wait_with_status(Uint32 ms, const char *title, const char *detail)
+{
+    Uint32 deadline = SDL_GetTicks() + ms;
+    for (;;) {
+        UserAction action = poll_user_action();
+        if (action != USER_NONE)
+            return action;
+        if ((Sint32)(SDL_GetTicks() - deadline) >= 0)
+            return USER_NONE;
+        ui_render_status(g_renderer, title, detail);
+        SDL_RenderPresent(g_renderer);
+        SDL_Delay(16);
+    }
+}
+
+// ── Wake the console and wait until it accepts connections ───────────────────
+// Ask the console for its state first. Only a console in rest mode gets the
+// wakeup and the long wait (wakeup_delay_ms); one that is awake or does not
+// answer gets a short wait, so a dead network fails an attempt quickly.
+// Poll until the PS5 becomes reachable (TCP connect to port 9295) rather than
+// using a fixed delay. Resend the wakeup packet every 5s in case the first UDP was lost.
+#define CONSOLE_STATE_TIMEOUT_MS 2000
+#define CONSOLE_READY_WAIT_MS    5000
+
+static void console_state_cb(ChiakiDiscoveryHost *host, void *user)
+{
+    *(volatile ChiakiDiscoveryHostState *)user = host->state;
+}
+
+static ChiakiDiscoveryHostState console_state(AppConfig *cfg, ChiakiLog *log, const char *title,
+                                              const char *detail)
+{
+    volatile ChiakiDiscoveryHostState state = CHIAKI_DISCOVERY_HOST_STATE_UNKNOWN;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(cfg->ps5 ? CHIAKI_DISCOVERY_PORT_PS5 : CHIAKI_DISCOVERY_PORT_PS4);
+    if (inet_pton(AF_INET, cfg->host, &sa.sin_addr) != 1)
+        return state;
+
+    ChiakiDiscovery discovery;
+    if (chiaki_discovery_init(&discovery, log, AF_INET) != CHIAKI_ERR_SUCCESS)
+        return state;
+    ChiakiDiscoveryThread thread;
+    if (chiaki_discovery_thread_start_oneshot(&thread, &discovery, console_state_cb, (void *)&state) == CHIAKI_ERR_SUCCESS)
+    {
+        ChiakiDiscoveryPacket packet;
+        memset(&packet, 0, sizeof(packet));
+        packet.cmd = CHIAKI_DISCOVERY_CMD_SRCH;
+        packet.protocol_version = cfg->ps5 ? CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS5 : CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS4;
+        Uint32 start = SDL_GetTicks(), next_send = start;
+        while (state == CHIAKI_DISCOVERY_HOST_STATE_UNKNOWN
+               && SDL_GetTicks() - start < CONSOLE_STATE_TIMEOUT_MS)
+        {
+            if ((Sint32)(SDL_GetTicks() - next_send) >= 0)
+            {
+                chiaki_discovery_send(&discovery, &packet, (struct sockaddr *)&sa, sizeof(sa));
+                next_send = SDL_GetTicks() + 500;
+            }
+            ui_render_status(g_renderer, title, detail);
+            SDL_RenderPresent(g_renderer);
+            SDL_Delay(16);
+        }
+        chiaki_discovery_thread_stop(&thread);
+    }
+    chiaki_discovery_fini(&discovery);
+    return state;
+}
+
+static UserAction wake_console(AppConfig *cfg, ChiakiLog *log, const char *title, const char *detail)
+{
+    ChiakiDiscoveryHostState state = console_state(cfg, log, title, detail);
+    bool standby = state == CHIAKI_DISCOVERY_HOST_STATE_STANDBY;
+    app_log_always("[WAKEUP] Console state: %s\n",
+                   state == CHIAKI_DISCOVERY_HOST_STATE_UNKNOWN ? "no answer" : chiaki_discovery_host_state_string(state));
+    if (standby && cfg->psn_refresh_token && cfg->psn_refresh_token[0])
+        do_psn_wakeup(cfg, log);
+    else if (state != CHIAKI_DISCOVERY_HOST_STATE_READY)
+        do_wakeup(cfg, log);
+
+    Uint32 wait_ms = standby ? (Uint32)cfg->wakeup_delay_ms : CONSOLE_READY_WAIT_MS;
+    Uint32 deadline      = SDL_GetTicks() + wait_ms;
+    Uint32 next_wakeup   = SDL_GetTicks() + 5000;
+    app_log_always("[WAKEUP] Waiting up to %ums for PS5 to become ready...\n", (unsigned)wait_ms);
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(9295);
+    inet_pton(AF_INET, cfg->host, &sa.sin_addr);
+
+    while (SDL_GetTicks() < deadline)
+    {
+        UserAction action = poll_user_action();
+        if (action != USER_NONE)
+            return action;
+
+        ui_render_status(g_renderer, standby ? "Waking console" : title, detail);
+        SDL_RenderPresent(g_renderer);
+
+        if (standby && SDL_GetTicks() >= next_wakeup)
+        {
+            do_wakeup(cfg, log);
+            next_wakeup = SDL_GetTicks() + 5000;
+        }
+
+        int probe = socket(AF_INET, SOCK_STREAM, 0);
+        if (probe < 0)
+        {
+            app_log("[WAKEUP] probe: socket() failed: %s\n", strerror(errno));
+            SDL_Delay(500);
+            continue;
+        }
+        int flags = fcntl(probe, F_GETFL, 0);
+        fcntl(probe, F_SETFL, flags | O_NONBLOCK);
+
+        int rc = connect(probe, (struct sockaddr *)&sa, sizeof(sa));
+        if (rc == 0)
+        {
+            close(probe);
+            app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
+            return USER_NONE;
+        }
+        else if (errno == EINPROGRESS)
+        {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(probe, &wfds);
+            struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+            int sel = select(probe + 1, NULL, &wfds, NULL, &tv);
+            if (sel > 0)
+            {
+                int err2 = 0;
+                socklen_t len = sizeof(err2);
+                getsockopt(probe, SOL_SOCKET, SO_ERROR, &err2, &len);
+                if (err2 == 0)
+                {
+                    close(probe);
+                    app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
+                    return USER_NONE;
+                }
+                app_log("[WAKEUP] probe: %s (errno=%d)\n",
+                        err2 == ECONNREFUSED ? "ECONNREFUSED — PS5 NIC up, port 9295 closed"
+                                             : strerror(err2), err2);
+            }
+            else if (sel == 0)
+            {
+                app_log("[WAKEUP] probe: select timeout — PS5 not yet reachable\n");
+            }
+            else
+            {
+                app_log("[WAKEUP] probe: select error: %s\n", strerror(errno));
+            }
+        }
+        else
+        {
+            app_log("[WAKEUP] probe: connect immediate error: %s (errno=%d)\n",
+                    strerror(errno), errno);
+        }
+        close(probe);
+        SDL_Delay(500);
+    }
+    app_log_always("[WAKEUP] Deadline reached — attempting connection anyway\n");
+    return USER_NONE;
+}
+
+// ── Media pipeline (one per session, so each stream starts from a clean decoder) ──
+
+typedef struct {
+    SS4S_Player  *player;
+    VideoContext *video;
+    AudioContext *audio;
+} Media;
+
+static bool media_open(Media *m, const AppConfig *cfg, int codec)
+{
+    memset(m, 0, sizeof(*m));
+    m->player = SS4S_PlayerOpen();
+    if (!m->player)
+    {
+        app_log("[APP] SS4S_PlayerOpen failed\n");
+        return false;
+    }
+    SS4S_PlayerSetWaitAudioVideoReady(m->player, true);
+    SS4S_PlayerSetViewportSize(m->player, cfg->video_width, cfg->video_height);
+
+    // ── Exported window (webOS 5+) ─────────────────────────────────────────
+    // On webOS 5+, NDL requires the app to pass its SDL window's native webOS
+    // window ID to the NDL backend so that UMS (User Media Service) grants
+    // foreground video-plane access.  Without this the video plane is either
+    // not shown or gets background priority (black screen).
+    //
+    // SDL_GetWindowWMInfo() returns a webOS-specific SDL_SysWMinfo struct.
+    // On the webosbrew SDL2 port, info.info.dummy (or a webOS-specific field)
+    // may contain the exported window ID.  We pass it via the SS4S env var
+    // that the NDL module reads, OR via a direct SS4S API if available.
+    {
+        SDL_SysWMinfo wm_info;
+        SDL_VERSION(&wm_info.version);
+        if (SDL_GetWindowWMInfo(g_window, &wm_info)) {
+            app_log("[APP] SDL_GetWindowWMInfo OK — subsystem=%d\n",
+                    (int)wm_info.subsystem);
+            // On the webOS SDL2 build, the exported window ID is stored in
+            // wm_info as a string pointer.  The field name varies by SDL build;
+            // we log the raw bytes so we can identify it.
+            app_log("[APP] WM info bytes (first 64): ");
+            const unsigned char *raw = (const unsigned char *)&wm_info.info;
+            for (int _i = 0; _i < 64 && _i < (int)sizeof(wm_info.info); _i++)
+                app_log("%02x ", raw[_i]);
+            app_log("\n");
+        } else {
+            app_log("[APP] SDL_GetWindowWMInfo FAILED: %s\n", SDL_GetError());
+        }
+    }
+    app_log("[APP] SS4S player opened\n");
+
+    app_log("[APP] Calling video_init...\n");
+    m->video = video_init(m->player, cfg->video_width, cfg->video_height, cfg->video_fps, codec,
+                          cfg->hevc_rps_keep);
+    if (!m->video)
+    {
+        app_log("[APP] video_init failed\n");
+        SS4S_PlayerClose(m->player);
+        m->player = NULL;
+        return false;
+    }
+    app_log("[APP] video_init OK\n");
+
+    m->audio = audio_init(m->player);
+    if (!m->audio)
+    {
+        app_log("[APP] audio_init failed\n");
+        video_fini(m->video);
+        SS4S_PlayerClose(m->player);
+        memset(m, 0, sizeof(*m));
+        return false;
+    }
+    app_log("[APP] audio_init OK\n");
+    return true;
+}
+
+static void media_close(Media *m)
+{
+    audio_fini(m->audio);
+    video_fini(m->video);
+    if (m->player)
+        SS4S_PlayerClose(m->player);
+    memset(m, 0, sizeof(*m));
+}
+
+// ── Console login passcode ───────────────────────────────────────────────────
+// Asked for on the main thread when the session reports the request; the reply
+// goes to libchiaki from here, never from inside its event callback.
+
+static bool pin_prompt_abort(void)
+{
+    return g_session_ended || g_should_exit;
+}
+
+static UserAction prompt_login_pin(InputContext *input_ctx, bool incorrect)
+{
+    char pin[4];
+    input_set_session(input_ctx, NULL);      // the pad drives the prompt, not the console
+    input_set_menu_keys(input_ctx, true);
+    UIResult r = ui_run_pin_prompt(g_renderer, incorrect, pin, pin_prompt_abort);
+    input_set_menu_keys(input_ctx, false);
+    input_set_session(input_ctx, &g_session);
+
+    if (r == UI_RESULT_CONNECT)
+    {
+        app_log_always("[APP] Sending the login passcode to the console\n");
+        chiaki_session_set_login_pin(&g_session, (const uint8_t *)pin, sizeof(pin));
+        for (volatile char *p = pin; p < pin + sizeof(pin); p++)
+            *p = 0;
+        return USER_NONE;
+    }
+    if (r == UI_RESULT_QUIT)
+    {
+        app_log_always("[APP] Login passcode prompt cancelled\n");
+        return USER_CANCEL;
+    }
+    return g_should_exit ? USER_EXIT : USER_NONE;   // the session ended meanwhile
+}
+
+// ── One session attempt ───────────────────────────────────────────────────────
+
+typedef struct {
+    UserAction user;        // what the user did, if anything
+    bool connected;         // the console accepted the stream
+    ChiakiQuitReason reason;
+} SessionResult;
+
+static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, ChiakiLog *chiaki_log,
+                                 InputContext *input_ctx, StatsOverlay *stats_overlay,
+                                 const char *title, const char *starting_title, const char *detail)
+{
+    SessionResult res = { USER_NONE, false, CHIAKI_QUIT_REASON_NONE };
+
+    // Reset per-session flags before every attempt.
+    g_session_ended = false;
+    g_connected     = false;
+    g_pin_requested = false;
+    g_quit_reason   = CHIAKI_QUIT_REASON_NONE;
+    g_quit_reason_str[0] = '\0';
+    g_ps5_sleeping  = false;
+    g_have_video_frame = false;
+
+    // Reset per-session stats counters
+    stats_reset(&g_stream_stats);
+    stats_set_video_format(&g_stream_stats, cfg->video_width, cfg->video_height, cfg->video_fps,
+                         info->video_profile.codec);
+
+    // Show a minimal loading screen immediately.
+    ui_render_status(g_renderer, title, detail);
+    SDL_RenderPresent(g_renderer);
+
+    if (cfg->wakeup)
+    {
+        res.user = wake_console(cfg, chiaki_log, title, detail);
+        if (res.user != USER_NONE)
+            return res;
+    }
+
+    Media media;
+    if (!media_open(&media, cfg, info->video_profile.codec))
+        return res;
+
+    ChiakiErrorCode err = chiaki_session_init(&g_session, info, chiaki_log);
+    if (err != CHIAKI_ERR_SUCCESS)
+    {
+        app_log("[APP] chiaki_session_init failed: %s\n", chiaki_error_string(err));
+        media_close(&media);
+        return res;
+    }
+
+    chiaki_session_set_event_cb(&g_session, session_event_cb, NULL);
+    chiaki_session_set_video_sample_cb(&g_session,
+        video_sample_cb, media.video);
+    app_log("[APP] Video callback registered\n");
+
+    if (info->enable_dualsense) {
+        ChiakiAudioSink haptics_sink = { .user = input_ctx, .header_cb = NULL, .frame_cb = haptics_frame_cb };
+        chiaki_session_set_haptics_sink(&g_session, &haptics_sink);
+    }
+
+    ChiakiAudioSink audio_sink = audio_make_sink(media.audio);
+    chiaki_session_set_audio_sink(&g_session, &audio_sink);
+    app_log("[APP] Audio sink registered: header_cb=%p frame_cb=%p user=%p\n",
+            (void *)audio_sink.header_cb,
+            (void *)audio_sink.frame_cb,
+            audio_sink.user);
+
+    err = chiaki_session_start(&g_session);
+    if (err != CHIAKI_ERR_SUCCESS)
+    {
+        app_log("[APP] chiaki_session_start failed: %s\n", chiaki_error_string(err));
+        chiaki_session_fini(&g_session);
+        media_close(&media);
+        return res;
+    }
+
+    // Wire the evdev reader thread to this session so it can push
+    // controller state updates. The reader thread was started in
+    // input_init() and waits for a non-NULL session pointer.
+    input_set_session(input_ctx, &g_session);
+    mic_session_start(g_mic, &g_session);
+    app_log_always("[APP] Session started — entering event loop\n");
+
+    // ── Per-session event loop ────────────────────────────────────────────
+    SDL_Event ev;
+
+    // Track when the first video frame arrives so we can show a
+    // brief startup hint ("Press UP for stats overlay").
+    uint32_t stream_start_ms = 0;
+
+    while (!g_session_ended && res.user == USER_NONE)
+    {
+        if (g_should_exit)
+            res.user = USER_EXIT;
+        if (res.user == USER_NONE && g_pin_requested)
+        {
+            g_pin_requested = false;
+            res.user = prompt_login_pin(input_ctx, g_pin_incorrect);
+            continue;
+        }
+        while (res.user == USER_NONE && SDL_PollEvent(&ev))
+        {
+            if (ev.type == SDL_QUIT)
+            {
+                // SDL_QUIT arrives when the user presses Home on webOS.
+                // Treat it as a deliberate exit — no reconnect.
+                app_log("[APP] SDL_QUIT received (Home button?) — exiting\n");
+                res.user = USER_EXIT;
+                break;
+            }
+            // TV remote Back button → exit the app (not forwarded to PS5).
+            // Before the first frame it only cancels the connection attempt.
+            // All gamepad buttons are handled in input.c's evdev reader thread
+            // via EVIOCGRAB — the system never sees them.
+            if (ev.type == SDL_KEYDOWN && is_back_key(ev.key.keysym.sym))
+            {
+                app_log("[APP] Remote Back/Escape — %s\n", g_have_video_frame ? "exiting" : "cancelling");
+                res.user = g_have_video_frame ? USER_EXIT : USER_CANCEL;
+                break;
+            }
+            // ── Block TV remote navigation keys during streaming ─────────
+            // During an active stream, the TV remote should not send any
+            // input to the PS5 — only the gamepad (via evdev in input.c)
+            // controls the console.  Remote keys we handle here:
+            //   UP (short press) → toggle stats overlay
+            //   All other nav keys → swallowed silently
+            // Volume, Power, Mute are handled by webOS at the system level
+            // and never arrive as SDL events.  Back and Home are handled
+            // above before this block.
+            if (g_have_video_frame && (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP))
+            {
+                SDL_Keycode k = ev.key.keysym.sym;
+                bool is_up = (k == SDLK_UP || (int)k == 1073741906);    // WEBOS_KEY_UP
+
+                // Block ALL remote directional / navigation keys from
+                // reaching the PS5.  Gamepad D-pad is handled exclusively
+                // through the evdev reader thread in input.c.
+                bool is_remote_nav = is_up
+                    || k == SDLK_DOWN   || (int)k == 1073741905   // WEBOS_KEY_DOWN
+                    || k == SDLK_LEFT   || (int)k == 1073741904   // WEBOS_KEY_LEFT
+                    || k == SDLK_RIGHT  || (int)k == 1073741903   // WEBOS_KEY_RIGHT
+                    || k == SDLK_RETURN || (int)k == 1073741912   // WEBOS_KEY_ENTER / OK
+                    || (int)k == 1073742093                        // WEBOS_KEY_RED
+                    || (int)k == 1073742089                        // WEBOS_KEY_GREEN
+                    || (int)k == 1073742090                        // WEBOS_KEY_YELLOW
+                    || (int)k == 1073742091;                       // WEBOS_KEY_BLUE
+
+                if (is_remote_nav)
+                {
+                    // Toggle stats overlay on short press of UP (KEYDOWN, no repeat)
+                    if (is_up && ev.type == SDL_KEYDOWN && !ev.key.repeat)
+                    {
+                        stats_overlay_toggle(stats_overlay);
+                        app_log_always("[UI] Stats overlay %s (UP to toggle)\n",
+                                       stats_overlay->enabled ? "ON" : "OFF");
+                    }
+                    // Swallow all remote nav keys — don't forward to PS5
+                    continue;
+                }
+            }
+            input_handle_event(&ev, input_ctx, &g_session);
+        }
+        if (res.user != USER_NONE)
+            break;
+
+        // While we're waiting for the first video sample, show an opaque
+        // loading screen. Once video starts, switch back to transparent
+        // frames so the NDL plane underneath shows through.
+        if (!g_have_video_frame)
+        {
+            ui_render_status(g_renderer, starting_title, detail);
+            SDL_RenderPresent(g_renderer);
+            SDL_Delay(16);
+        }
+        else
+        {
+            // Capture the moment the first video frame appeared.
+            if (stream_start_ms == 0)
+                stream_start_ms = SDL_GetTicks();
+
+            // Present a transparent frame each tick.
+            // This does two things: (1) keeps the webOS compositor seeing
+            // active frame production so it won't terminate the app for
+            // inactivity, and (2) ensures the NDL video plane underneath
+            // is composited and visible on screen.
+            SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+            SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 0);
+            SDL_RenderClear(g_renderer);
+
+            // Update + draw stats overlay (if enabled)
+            if (stats_overlay->enabled)
+            {
+                int lat_us = 0;
+                if (SS4S_PlayerGetVideoLatency(media.player, 1000000, &lat_us))
+                    atomic_store_explicit(&g_stream_stats.video_latency_ms,
+                                         (lat_us + 500) / 1000,
+                                         memory_order_relaxed);
+                else
+                    atomic_store_explicit(&g_stream_stats.video_latency_ms, -1, memory_order_relaxed);
+            }
+            stats_overlay_update(stats_overlay, &g_stream_stats, SDL_GetTicks());
+            if (stats_overlay->enabled)
+                ui_render_stats_overlay(g_renderer, stats_overlay->text);
+
+            // Show a brief startup hint for 6 seconds (with 1s fade-out)
+            // so users know they can press UP for the stats overlay.
+            // Skip the hint if the stats overlay is already visible.
+            if (!stats_overlay->enabled && stream_start_ms != 0)
+            {
+                const uint32_t hint_duration_ms = 6000;
+                const uint32_t fade_ms = 1000;
+                uint32_t elapsed = (uint32_t)(SDL_GetTicks() - stream_start_ms);
+                if (elapsed < hint_duration_ms)
+                {
+                    float opacity = 1.0f;
+                    if (elapsed > hint_duration_ms - fade_ms)
+                        opacity = (float)(hint_duration_ms - elapsed) / (float)fade_ms;
+                    ui_render_hint(g_renderer, "Press UP on remote for stream stats", opacity);
+                }
+            }
+
+            SDL_RenderPresent(g_renderer);
+            SDL_Delay(4);   // ~250Hz loop; keeps compositor alive without adding input latency
+        }
+    }
+
+    if (g_should_exit)
+        res.user = USER_EXIT;
+    res.connected = g_connected;
+    res.reason    = g_quit_reason;
+
+    // The stream is gone: say so while the session shuts down.
+    if (res.user == USER_NONE && g_connected)
+    {
+        ui_render_status(g_renderer, "Disconnected", "Connection to the console was lost");
+        SDL_RenderPresent(g_renderer);
+    }
+
+    // ── Session teardown ──────────────────────────────────────────────────
+    // Only send the sleep command if WE are the one exiting (Home button etc).
+    // If the PS5 itself went to Rest Mode, it already sent the goodbye — skip it.
+    if (cfg->sleep_on_exit && res.user == USER_EXIT && g_connected
+        && !g_ps5_sleeping)
+    {
+        app_log("[APP] Sending PS5 to rest mode\n");
+        chiaki_session_goto_bed(&g_session);
+        SDL_Delay(500);
+    }
+
+    // Detach session from evdev reader before tearing down the session.
+    mic_session_stop(g_mic);
+    input_set_session(input_ctx, NULL);
+    app_log_always("[APP] Stopping session (reason=%d)\n", (int)g_quit_reason);
+    chiaki_session_stop(&g_session);
+    chiaki_session_join(&g_session);
+    chiaki_session_fini(&g_session);
+    media_close(&media);
+    return res;
+}
+
+// ── Stream: connect, and reconnect after a drop, until the stream is over ────
+// Returns USER_EXIT to close the app; otherwise the launcher is shown again,
+// with notice set to the reason the stream ended (empty if the user cancelled).
+
+static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext *input_ctx,
+                             StatsOverlay *stats_overlay, char *notice, size_t notice_size)
+{
+    notice[0] = '\0';
+
+    // Determine codec once - used by both video_init (SS4S) and info.video_profile.codec (Chiaki).
+    bool force_h264    = cfg->video_codec && strcmp(cfg->video_codec, "h264") == 0;
+    bool want_h265_hdr = cfg->video_codec && strcmp(cfg->video_codec, "h265_hdr") == 0;
+
+    int requested_codec = CHIAKI_CODEC_H264;
+    if(cfg->ps5)
+    {
+        if(force_h264)
+            requested_codec = CHIAKI_CODEC_H264;
+        else if(want_h265_hdr)
+            requested_codec = CHIAKI_CODEC_H265_HDR;
+        else
+            requested_codec = CHIAKI_CODEC_H265;
+    }
+    else
+    {
+        // PS4 sessions do not support HEVC/HDR in Chiaki; force H.264.
+        requested_codec = CHIAKI_CODEC_H264;
+        if(want_h265_hdr)
+            app_log_always("[APP] video_codec=h265_hdr requested but ps5=false - forcing H.264\n");
+    }
+
+    // ── Build connect info (done once, reused across reconnects) ──────────────
+    ChiakiConnectInfo info;
+    memset(&info, 0, sizeof(info));
+    info.host = cfg->host;
+    info.ps5  = cfg->ps5;
+
+    size_t decoded_len;
+    uint8_t account_id_raw[8];
+    bool keys_ok = true;
+
+    decoded_len = sizeof(info.regist_key);
+    if (chiaki_base64_decode(cfg->registered_key_b64,
+                             strlen(cfg->registered_key_b64),
+                             info.regist_key, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    {
+        app_log("[APP] Failed to decode registered_key\n");
+        keys_ok = false;
+    }
+    decoded_len = sizeof(info.morning);
+    if (keys_ok && chiaki_base64_decode(cfg->rp_key_b64,
+                             strlen(cfg->rp_key_b64),
+                             info.morning, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    {
+        app_log("[APP] Failed to decode rp_key\n");
+        keys_ok = false;
+    }
+    decoded_len = sizeof(account_id_raw);
+    if (keys_ok && chiaki_base64_decode(cfg->psn_account_id_b64,
+                             strlen(cfg->psn_account_id_b64),
+                             account_id_raw, &decoded_len) != CHIAKI_ERR_SUCCESS)
+    {
+        app_log("[APP] Failed to decode psn_account_id\n");
+        keys_ok = false;
+    }
+    if (!keys_ok)
+    {
+        snprintf(notice, notice_size, "The registration in config.json could not be read.");
+        return USER_CANCEL;
+    }
+    memcpy(&info.psn_account_id, account_id_raw, sizeof(info.psn_account_id));
+
+    info.video_profile.width   = cfg->video_width;
+    info.video_profile.height  = cfg->video_height;
+    info.video_profile.max_fps = cfg->video_fps;
+    info.video_profile.bitrate = cfg->video_bitrate;
+
+    info.video_profile.codec = requested_codec;
+    info.packet_loss_max = cfg->packet_loss_max;
+    info.takion_version = (uint8_t)cfg->takion_version;
+
+    // DualSense mode only with a DualSense whose output reports work: the PS5 then sends
+    // haptics as audio instead of rumble events.
+    info.enable_dualsense = cfg->enable_dualsense && input_has_dualsense_output(input_ctx);
+    app_log("[APP] DualSense mode: %s\n", info.enable_dualsense ? "on" :
+            cfg->enable_dualsense ? "off (no DualSense with Bluetooth output)" : "off (config)");
+    input_set_bt_haptics(input_ctx, info.enable_dualsense && cfg->dualsense_haptics);
+    if (info.enable_dualsense && cfg->dualsense_mic)
+        g_mic = mic_new(input_ctx, chiaki_log, cfg->dualsense_mic_unmuted);
+    app_log("[APP] DualSense mic: %s\n", g_mic ? "on (mic button unmutes)" :
+            info.enable_dualsense && cfg->dualsense_mic ? "off (init failed)" : "off");
+
+    // ── Session / reconnect loop ──────────────────────────────────────────────
+    UserAction user = USER_NONE;
+    int failures = 0;      // attempts in a row that ended before the stream connected
+    bool lost = false;     // a stream was lost: later attempts are reconnects
+    for (int attempt = 1; ; attempt++)
+    {
+        char detail[128];
+        snprintf(detail, sizeof(detail), "Attempt %d of %d - press BACK to cancel",
+                 failures + 1, RECONNECT_MAX_ATTEMPTS);
+        const char *title = lost ? "Reconnecting" : "Connecting";
+        app_log_always("[APP] Session attempt %d (%s %d of %d)\n", attempt,
+                       lost ? "reconnect" : "connect", failures + 1, RECONNECT_MAX_ATTEMPTS);
+
+        SessionResult res = run_session(cfg, &info, chiaki_log, input_ctx, stats_overlay,
+                                        title, lost ? title : "Starting stream",
+                                        failures || lost ? detail : "Please wait");
+        if (res.user != USER_NONE)
+        {
+            user = res.user;
+            break;
+        }
+
+        const char *final = quit_reason_final(res.reason, g_quit_reason_str);
+        // After our own stream was lost the console holds that session for a while
+        // and answers "in use"; retry it like a network error.
+        if (lost && res.reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE)
+            final = NULL;
+        if (final)
+        {
+            app_log_always("[APP] Session ended: %s\n", final);
+            snprintf(notice, notice_size, "%s", final);
+            break;
+        }
+
+        if (res.connected)
+        {
+            lost = true;
+            failures = 0;
+        }
+        else if (++failures >= RECONNECT_MAX_ATTEMPTS)
+        {
+            app_log_always("[APP] Giving up after %d attempts (last reason %s)\n",
+                           failures, chiaki_quit_reason_string(res.reason));
+            snprintf(notice, notice_size, "Could not %s (%s).",
+                     lost ? "reconnect" : "connect", chiaki_quit_reason_string(res.reason));
+            break;
+        }
+
+        int idx = failures ? failures - 1 : 0;
+        Uint32 delay = reconnect_backoff_ms[idx < 4 ? idx : 3];
+        app_log_always("[APP] Session ended (%s) — retrying in %u ms\n",
+                       chiaki_quit_reason_string(res.reason), (unsigned)delay);
+        snprintf(detail, sizeof(detail), "Retrying in %u s - press BACK to cancel",
+                 (unsigned)(delay / 1000));
+        user = wait_with_status(delay, lost ? "Disconnected" : "Could not connect", detail);
+        if (user != USER_NONE)
+            break;
+    }
+
+    mic_free(g_mic);
+    g_mic = NULL;
+    return user == USER_EXIT ? USER_EXIT : USER_CANCEL;
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -1153,531 +1908,64 @@ int main(int argc, char *argv[])
     ChiakiLog chiaki_log;
     chiaki_log_init(&chiaki_log, cfg.log_level, log_cb, NULL);
 
-    // ── Launcher UI (shown on every launch) ───────────────────────────────
-
-    app_log("[APP] Showing launcher UI\n");
-    SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);  // opaque for UI
-    SDL_RenderClear(g_renderer);
-    SDL_RenderPresent(g_renderer);
-    SDL_SetWindowSize(g_window, cfg.video_width, cfg.video_height);
-    UIResult ui_result = ui_run_registration(g_renderer, &cfg, config_path, &chiaki_log);
-
-    // Back to transparent so NDL plane shows through during stream
-    SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 0);
-    SDL_RenderClear(g_renderer);
-    SDL_RenderPresent(g_renderer);
-
-    if (ui_result != UI_RESULT_CONNECT)
-    {
-        app_log("[APP] Launcher dismissed\n");
-        goto cleanup_sdl;
-    }
-
-    if (g_should_exit)
-        goto cleanup_sdl;
-
-    // ── SS4S init ─────────────────────────────────────────────────────────────
-    app_log("[APP] Initialising SS4S (module: %s)\n", cfg.ss4s_module);
-    SS4S_Config ss4s_cfg = {
-        .audioDriver = cfg.ss4s_module,
-        .videoDriver = cfg.ss4s_module,
-    };
-    SS4S_Init(argc, argv, &ss4s_cfg);
-    SS4S_PostInit(argc, argv);
-
-    SS4S_Player *ss4s_player = SS4S_PlayerOpen();
-    if (!ss4s_player)
-    {
-        app_log("[APP] SS4S_PlayerOpen failed\n");
-        goto cleanup_sdl;
-    }
-    SS4S_PlayerSetWaitAudioVideoReady(ss4s_player, true);
-    SS4S_PlayerSetViewportSize(ss4s_player, cfg.video_width, cfg.video_height);
-
-    // ── Exported window (webOS 5+) ─────────────────────────────────────────
-    // On webOS 5+, NDL requires the app to pass its SDL window's native webOS
-    // window ID to the NDL backend so that UMS (User Media Service) grants
-    // foreground video-plane access.  Without this the video plane is either
-    // not shown or gets background priority (black screen).
-    //
-    // SDL_GetWindowWMInfo() returns a webOS-specific SDL_SysWMinfo struct.
-    // On the webosbrew SDL2 port, info.info.dummy (or a webOS-specific field)
-    // may contain the exported window ID.  We pass it via the SS4S env var
-    // that the NDL module reads, OR via a direct SS4S API if available.
-    {
-        SDL_SysWMinfo wm_info;
-        SDL_VERSION(&wm_info.version);
-        if (SDL_GetWindowWMInfo(g_window, &wm_info)) {
-            app_log("[APP] SDL_GetWindowWMInfo OK — subsystem=%d\n",
-                    (int)wm_info.subsystem);
-            // On the webOS SDL2 build, the exported window ID is stored in
-            // wm_info as a string pointer.  The field name varies by SDL build;
-            // we log the raw bytes so we can identify it.
-            app_log("[APP] WM info bytes (first 64): ");
-            const unsigned char *raw = (const unsigned char *)&wm_info.info;
-            for (int _i = 0; _i < 64 && _i < (int)sizeof(wm_info.info); _i++)
-                app_log("%02x ", raw[_i]);
-            app_log("\n");
-        } else {
-            app_log("[APP] SDL_GetWindowWMInfo FAILED: %s\n", SDL_GetError());
-        }
-    }
-    app_log("[APP] SS4S player opened\n");
-
-    // ── Video / Audio / Input init ────────────────────────────────────────────
-    // Determine codec once - used by both video_init (SS4S) and info.video_profile.codec (Chiaki).
-    bool force_h264    = cfg.video_codec && strcmp(cfg.video_codec, "h264") == 0;
-    bool want_h265_hdr = cfg.video_codec && strcmp(cfg.video_codec, "h265_hdr") == 0;
-
-    int requested_codec = CHIAKI_CODEC_H264;
-    if(cfg.ps5)
-    {
-        if(force_h264)
-            requested_codec = CHIAKI_CODEC_H264;
-        else if(want_h265_hdr)
-            requested_codec = CHIAKI_CODEC_H265_HDR;
-        else
-            requested_codec = CHIAKI_CODEC_H265;
-    }
-    else
-    {
-        // PS4 sessions do not support HEVC/HDR in Chiaki; force H.264.
-        requested_codec = CHIAKI_CODEC_H264;
-        if(want_h265_hdr)
-            app_log_always("[APP] video_codec=h265_hdr requested but ps5=false - forcing H.264\n");
-    }
-
-    app_log("[APP] Calling video_init...\n");
-    VideoContext *video_ctx = video_init(ss4s_player, cfg.video_width, cfg.video_height, cfg.video_fps, requested_codec,
-                                         cfg.hevc_rps_keep);
-    if (!video_ctx)
-    {
-        app_log("[APP] video_init failed\n");
-        SS4S_PlayerClose(ss4s_player);
-        SS4S_Quit();
-        goto cleanup_sdl;
-    }
-    app_log("[APP] video_init OK\n");
-
-    AudioContext *audio_ctx = audio_init(ss4s_player);
-    if (!audio_ctx)
-    {
-        app_log("[APP] audio_init failed\n");
-        video_fini(video_ctx);
-        SS4S_PlayerClose(ss4s_player);
-        SS4S_Quit();
-        goto cleanup_sdl;
-    }
-    app_log("[APP] audio_init OK\n");
-
-    InputContext *input_ctx = input_init();
-    g_input_ctx = input_ctx;
-
-    // ── Build connect info (done once, reused across reconnects) ──────────────
-    ChiakiConnectInfo info;
-    memset(&info, 0, sizeof(info));
-    info.host = cfg.host;
-    info.ps5  = cfg.ps5;
-
-    size_t decoded_len;
-
-    decoded_len = sizeof(info.regist_key);
-    if (chiaki_base64_decode(cfg.registered_key_b64,
-                             strlen(cfg.registered_key_b64),
-                             info.regist_key, &decoded_len) != CHIAKI_ERR_SUCCESS)
-    {
-        app_log("[APP] Failed to decode registered_key\n");
-        goto cleanup_session_ctx;
-    }
-    decoded_len = sizeof(info.morning);
-    if (chiaki_base64_decode(cfg.rp_key_b64,
-                             strlen(cfg.rp_key_b64),
-                             info.morning, &decoded_len) != CHIAKI_ERR_SUCCESS)
-    {
-        app_log("[APP] Failed to decode rp_key\n");
-        goto cleanup_session_ctx;
-    }
-    uint8_t account_id_raw[8];
-    decoded_len = sizeof(account_id_raw);
-    if (chiaki_base64_decode(cfg.psn_account_id_b64,
-                             strlen(cfg.psn_account_id_b64),
-                             account_id_raw, &decoded_len) != CHIAKI_ERR_SUCCESS)
-    {
-        app_log("[APP] Failed to decode psn_account_id\n");
-        goto cleanup_session_ctx;
-    }
-    memcpy(&info.psn_account_id, account_id_raw, sizeof(info.psn_account_id));
-
-    info.video_profile.width   = cfg.video_width;
-    info.video_profile.height  = cfg.video_height;
-    info.video_profile.max_fps = cfg.video_fps;
-    info.video_profile.bitrate = cfg.video_bitrate;
-
-    info.video_profile.codec = requested_codec;
-    info.packet_loss_max = cfg.packet_loss_max;
-    info.takion_version = (uint8_t)cfg.takion_version;
-
-    // DualSense mode only with a DualSense whose output reports work: the PS5 then sends
-    // haptics as audio instead of rumble events.
-    info.enable_dualsense = cfg.enable_dualsense && input_has_dualsense_output(input_ctx);
-    app_log("[APP] DualSense mode: %s\n", info.enable_dualsense ? "on" :
-            cfg.enable_dualsense ? "off (no DualSense with Bluetooth output)" : "off (config)");
-    input_set_bt_haptics(input_ctx, info.enable_dualsense && cfg.dualsense_haptics);
-    if (info.enable_dualsense && cfg.dualsense_mic)
-        g_mic = mic_new(input_ctx, &chiaki_log, cfg.dualsense_mic_unmuted);
-    app_log("[APP] DualSense mic: %s\n", g_mic ? "on (mic button unmutes)" :
-            info.enable_dualsense && cfg.dualsense_mic ? "off (init failed)" : "off");
-
-    // ── Session / reconnect loop ──────────────────────────────────────────────
-    // We stay inside this loop until the user deliberately exits (Home button,
-    // SIGTERM) or the PS5 requests a clean disconnect.  On network errors we
-    // wait a few seconds and retry so webOS doesn't need to relaunch the app.
-    int attempt = 0;
+    // ── Launcher UI and streams ──────────────────────────────────────────────
+    // The launcher is shown on every launch and again whenever a stream ends
+    // without the user closing the app, so Connect works without a restart.
+    char notice[192] = "";
+    bool ss4s_ready = false;
+    InputContext *input_ctx = NULL;   // kept from the first Connect until exit
     while (!g_should_exit)
     {
-        attempt++;
-        app_log_always("[APP] Session attempt %d — connecting to %s\n", attempt, cfg.host);
+        app_log("[APP] Showing launcher UI\n");
+        SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);  // opaque for UI
+        SDL_RenderClear(g_renderer);
+        SDL_RenderPresent(g_renderer);
+        SDL_SetWindowSize(g_window, cfg.video_width, cfg.video_height);
+        UIResult ui_result = ui_run_registration(g_renderer, &cfg, config_path, &chiaki_log,
+                                                 notice[0] ? notice : NULL);
 
-        // Reset per-session flags before every attempt.
-        g_session_ended = false;
-        g_quit_reason   = CHIAKI_QUIT_REASON_NONE;
-        g_ps5_sleeping  = false;
-        g_have_video_frame = false;
-
-        // Reset per-session stats counters
-        stats_reset(&g_stream_stats);
-        stats_set_video_format(&g_stream_stats, cfg.video_width, cfg.video_height, cfg.video_fps,
-                             info.video_profile.codec);
-
-        // Show a minimal loading screen immediately.
-        ui_render_loading(g_renderer, "Connecting");
+        // Back to transparent so NDL plane shows through during stream
+        SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 0);
+        SDL_RenderClear(g_renderer);
         SDL_RenderPresent(g_renderer);
 
-        // ── Wakeup ───────────────────────────────────────────────────────────
-        // Send wakeup on the first attempt only.  Poll until the PS5 becomes
-        // reachable (TCP connect to port 9295) rather than using a fixed delay
-        // so we connect the moment it is ready whether it was asleep or awake.
-        // Resend the wakeup packet every 5s in case the first UDP was lost.
-        if (cfg.wakeup && attempt == 1)
+        if (ui_result != UI_RESULT_CONNECT)
         {
-            if (cfg.psn_refresh_token && cfg.psn_refresh_token[0])
-                do_psn_wakeup(&cfg, &chiaki_log);
-            else
-                do_wakeup(&cfg, &chiaki_log);
-
-            Uint32 deadline      = SDL_GetTicks() + (Uint32)cfg.wakeup_delay_ms;
-            Uint32 next_wakeup   = SDL_GetTicks() + 5000;
-            app_log_always("[WAKEUP] Waiting up to %dms for PS5 to become ready...\n",
-                    cfg.wakeup_delay_ms);
-            bool ps5_ready = false;
-            SDL_Event ev;
-
-            struct sockaddr_in sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sin_family = AF_INET;
-            sa.sin_port   = htons(9295);
-            inet_pton(AF_INET, cfg.host, &sa.sin_addr);
-
-            while (!g_should_exit && SDL_GetTicks() < deadline)
-            {
-                while (SDL_PollEvent(&ev))
-                    if (ev.type == SDL_QUIT) { g_should_exit = true; break; }
-                if (g_should_exit) break;
-
-                ui_render_loading(g_renderer, "Waking console");
-                SDL_RenderPresent(g_renderer);
-
-                if (SDL_GetTicks() >= next_wakeup)
-                {
-                    do_wakeup(&cfg, &chiaki_log);
-                    next_wakeup = SDL_GetTicks() + 5000;
-                }
-
-                int probe = socket(AF_INET, SOCK_STREAM, 0);
-                if (probe < 0)
-                {
-                    app_log("[WAKEUP] probe: socket() failed: %s\n", strerror(errno));
-                    SDL_Delay(500);
-                    continue;
-                }
-                int flags = fcntl(probe, F_GETFL, 0);
-                fcntl(probe, F_SETFL, flags | O_NONBLOCK);
-
-                int rc = connect(probe, (struct sockaddr *)&sa, sizeof(sa));
-                if (rc == 0)
-                {
-                    close(probe);
-                    app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
-                    ps5_ready = true;
-                    break;
-                }
-                else if (errno == EINPROGRESS)
-                {
-                    fd_set wfds;
-                    FD_ZERO(&wfds);
-                    FD_SET(probe, &wfds);
-                    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-                    int sel = select(probe + 1, NULL, &wfds, NULL, &tv);
-                    if (sel > 0)
-                    {
-                        int err2 = 0;
-                        socklen_t len = sizeof(err2);
-                        getsockopt(probe, SOL_SOCKET, SO_ERROR, &err2, &len);
-                        if (err2 == 0)
-                        {
-                            close(probe);
-                            app_log_always("[WAKEUP] PS5 is ready (port 9295 open)\n");
-                            ps5_ready = true;
-                            break;
-                        }
-                        app_log("[WAKEUP] probe: %s (errno=%d)\n",
-                                err2 == ECONNREFUSED ? "ECONNREFUSED — PS5 NIC up, port 9295 closed"
-                                                     : strerror(err2), err2);
-                    }
-                    else if (sel == 0)
-                    {
-                        app_log("[WAKEUP] probe: select timeout — PS5 not yet reachable\n");
-                    }
-                    else
-                    {
-                        app_log("[WAKEUP] probe: select error: %s\n", strerror(errno));
-                    }
-                }
-                else
-                {
-                    app_log("[WAKEUP] probe: connect immediate error: %s (errno=%d)\n",
-                            strerror(errno), errno);
-                }
-                close(probe);
-                SDL_Delay(500);
-            }
-            if (!ps5_ready && !g_should_exit)
-                app_log_always("[WAKEUP] Deadline reached — attempting connection anyway\n");
-        }
-
-        ChiakiErrorCode err = chiaki_session_init(&g_session, &info, &chiaki_log);
-        if (err != CHIAKI_ERR_SUCCESS)
-        {
-            app_log("[APP] chiaki_session_init failed: %s\n", chiaki_error_string(err));
-            // Transient failure — wait and retry
-            SDL_Delay(5000);
-            continue;
-        }
-
-        chiaki_session_set_event_cb(&g_session, session_event_cb, NULL);
-        chiaki_session_set_video_sample_cb(&g_session,
-            video_sample_cb, video_ctx);
-        app_log("[APP] Video callback registered\n");
-
-        if (info.enable_dualsense) {
-            ChiakiAudioSink haptics_sink = { .user = input_ctx, .header_cb = NULL, .frame_cb = haptics_frame_cb };
-            chiaki_session_set_haptics_sink(&g_session, &haptics_sink);
-        }
-
-        ChiakiAudioSink audio_sink = audio_make_sink(audio_ctx);
-        chiaki_session_set_audio_sink(&g_session, &audio_sink);
-        app_log("[APP] Audio sink registered: header_cb=%p frame_cb=%p user=%p\n",
-                (void *)audio_sink.header_cb,
-                (void *)audio_sink.frame_cb,
-                audio_sink.user);
-
-        err = chiaki_session_start(&g_session);
-        if (err != CHIAKI_ERR_SUCCESS)
-        {
-            app_log("[APP] chiaki_session_start failed: %s\n", chiaki_error_string(err));
-            chiaki_session_fini(&g_session);
-            SDL_Delay(5000);
-            continue;
-        }
-
-        // Wire the evdev reader thread to this session so it can push
-        // controller state updates. The reader thread was started in
-        // input_init() and waits for a non-NULL session pointer.
-        input_set_session(input_ctx, &g_session);
-        mic_session_start(g_mic, &g_session);
-        app_log_always("[APP] Session started — entering event loop\n");
-
-        // ── Per-session event loop ────────────────────────────────────────────
-        SDL_Event ev;
-
-        // Track when the first video frame arrives so we can show a
-        // brief startup hint ("Press UP for stats overlay").
-        uint32_t stream_start_ms = 0;
-
-        while (!g_session_ended && !g_should_exit)
-        {
-            while (SDL_PollEvent(&ev))
-            {
-                if (ev.type == SDL_QUIT)
-                {
-                    // SDL_QUIT arrives when the user presses Home on webOS.
-                    // Treat it as a deliberate exit — no reconnect.
-                    app_log("[APP] SDL_QUIT received (Home button?) — exiting\n");
-                    g_should_exit   = true;
-                    g_session_ended = true;
-                    break;
-                }
-                // TV remote Back button → exit the app (not forwarded to PS5).
-                // All gamepad buttons are handled in input.c's evdev reader thread
-                // via EVIOCGRAB — the system never sees them.
-                if (ev.type == SDL_KEYDOWN &&
-                    (ev.key.keysym.sym == (SDL_Keycode)1073742094 ||  // WEBOS_KEY_BACK
-                     ev.key.keysym.sym == SDLK_ESCAPE))
-                {
-                    app_log("[APP] Remote Back/Escape — exiting\n");
-                    g_should_exit   = true;
-                    g_session_ended = true;
-                    break;
-                }
-                // ── Block TV remote navigation keys during streaming ─────────
-                // During an active stream, the TV remote should not send any
-                // input to the PS5 — only the gamepad (via evdev in input.c)
-                // controls the console.  Remote keys we handle here:
-                //   UP (short press) → toggle stats overlay
-                //   All other nav keys → swallowed silently
-                // Volume, Power, Mute are handled by webOS at the system level
-                // and never arrive as SDL events.  Back and Home are handled
-                // above before this block.
-                if (g_have_video_frame && (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP))
-                {
-                    SDL_Keycode k = ev.key.keysym.sym;
-                    bool is_up = (k == SDLK_UP || (int)k == 1073741906);    // WEBOS_KEY_UP
-
-                    // Block ALL remote directional / navigation keys from
-                    // reaching the PS5.  Gamepad D-pad is handled exclusively
-                    // through the evdev reader thread in input.c.
-                    bool is_remote_nav = is_up
-                        || k == SDLK_DOWN   || (int)k == 1073741905   // WEBOS_KEY_DOWN
-                        || k == SDLK_LEFT   || (int)k == 1073741904   // WEBOS_KEY_LEFT
-                        || k == SDLK_RIGHT  || (int)k == 1073741903   // WEBOS_KEY_RIGHT
-                        || k == SDLK_RETURN || (int)k == 1073741912   // WEBOS_KEY_ENTER / OK
-                        || (int)k == 1073742093                        // WEBOS_KEY_RED
-                        || (int)k == 1073742089                        // WEBOS_KEY_GREEN
-                        || (int)k == 1073742090                        // WEBOS_KEY_YELLOW
-                        || (int)k == 1073742091;                       // WEBOS_KEY_BLUE
-
-                    if (is_remote_nav)
-                    {
-                        // Toggle stats overlay on short press of UP (KEYDOWN, no repeat)
-                        if (is_up && ev.type == SDL_KEYDOWN && !ev.key.repeat)
-                        {
-                            stats_overlay_toggle(&stats_overlay);
-                            app_log_always("[UI] Stats overlay %s (UP to toggle)\n",
-                                           stats_overlay.enabled ? "ON" : "OFF");
-                        }
-                        // Swallow all remote nav keys — don't forward to PS5
-                        continue;
-                    }
-                }
-                input_handle_event(&ev, input_ctx, &g_session);
-            }
-
-            // While we're waiting for the first video sample, show an opaque
-            // loading screen. Once video starts, switch back to transparent
-            // frames so the NDL plane underneath shows through.
-            if (!g_have_video_frame)
-            {
-                ui_render_loading(g_renderer, "Starting stream");
-                SDL_RenderPresent(g_renderer);
-                SDL_Delay(16);
-            }
-            else
-            {
-                // Capture the moment the first video frame appeared.
-                if (stream_start_ms == 0)
-                    stream_start_ms = SDL_GetTicks();
-
-                // Present a transparent frame each tick.
-                // This does two things: (1) keeps the webOS compositor seeing
-                // active frame production so it won't terminate the app for
-                // inactivity, and (2) ensures the NDL video plane underneath
-                // is composited and visible on screen.
-                SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
-                SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 0);
-                SDL_RenderClear(g_renderer);
-
-                // Update + draw stats overlay (if enabled)
-                if (stats_overlay.enabled)
-                {
-                    int lat_us = 0;
-                    if (SS4S_PlayerGetVideoLatency(ss4s_player, 1000000, &lat_us))
-                        atomic_store_explicit(&g_stream_stats.video_latency_ms,
-                                             (lat_us + 500) / 1000,
-                                             memory_order_relaxed);
-                    else
-                        atomic_store_explicit(&g_stream_stats.video_latency_ms, -1, memory_order_relaxed);
-                }
-                stats_overlay_update(&stats_overlay, &g_stream_stats, SDL_GetTicks());
-                if (stats_overlay.enabled)
-                    ui_render_stats_overlay(g_renderer, stats_overlay.text);
-
-                // Show a brief startup hint for 6 seconds (with 1s fade-out)
-                // so users know they can press UP for the stats overlay.
-                // Skip the hint if the stats overlay is already visible.
-                if (!stats_overlay.enabled && stream_start_ms != 0)
-                {
-                    const uint32_t hint_duration_ms = 6000;
-                    const uint32_t fade_ms = 1000;
-                    uint32_t elapsed = (uint32_t)(SDL_GetTicks() - stream_start_ms);
-                    if (elapsed < hint_duration_ms)
-                    {
-                        float opacity = 1.0f;
-                        if (elapsed > hint_duration_ms - fade_ms)
-                            opacity = (float)(hint_duration_ms - elapsed) / (float)fade_ms;
-                        ui_render_hint(g_renderer, "Press UP on remote for stream stats", opacity);
-                    }
-                }
-
-                SDL_RenderPresent(g_renderer);
-                SDL_Delay(4);   // ~250Hz loop; keeps compositor alive without adding input latency
-            }
-        }
-
-        // ── Session teardown ──────────────────────────────────────────────────
-        // Only send the sleep command if WE are the one exiting (Home button etc).
-        // If the PS5 itself went to Rest Mode, it already sent the goodbye — skip it.
-        if (cfg.sleep_on_exit && g_should_exit
-            && !g_ps5_sleeping)
-        {
-            app_log("[APP] Sending PS5 to rest mode\n");
-            chiaki_session_goto_bed(&g_session);
-            SDL_Delay(500);
-        }
-
-        // Detach session from evdev reader before tearing down the session.
-        mic_session_stop(g_mic);
-        input_set_session(input_ctx, NULL);
-        app_log_always("[APP] Stopping session (reason=%d)\n", (int)g_quit_reason);
-        chiaki_session_stop(&g_session);
-        chiaki_session_join(&g_session);
-        chiaki_session_fini(&g_session);
-
-        // ── Reconnect decision ────────────────────────────────────────────────
-        if (!g_should_exit && should_reconnect(g_quit_reason))
-        {
-            app_log_always("[APP] Session ended due to network error — retrying in 4s...\n");
-            SDL_Delay(4000);
-            // Continue the outer while loop → new attempt
-        }
-        else
-        {
-            // Deliberate exit (SIGTERM, Home, PS5 kick) — leave the loop.
+            app_log("[APP] Launcher dismissed\n");
             break;
         }
+
+        if (g_should_exit)
+            break;
+
+        // ── SS4S init ─────────────────────────────────────────────────────────
+        if (!ss4s_ready)
+        {
+            app_log("[APP] Initialising SS4S (module: %s)\n", cfg.ss4s_module);
+            SS4S_Config ss4s_cfg = {
+                .audioDriver = cfg.ss4s_module,
+                .videoDriver = cfg.ss4s_module,
+            };
+            SS4S_Init(argc, argv, &ss4s_cfg);
+            SS4S_PostInit(argc, argv);
+            ss4s_ready = true;
+        }
+        if (!input_ctx)
+        {
+            input_ctx = input_init();
+            g_input_ctx = input_ctx;
+        }
+
+        if (run_stream(&cfg, &chiaki_log, input_ctx, &stats_overlay, notice, sizeof(notice)) == USER_EXIT)
+            break;
     }
 
-cleanup_session_ctx:
-    mic_free(g_mic);
-    g_mic = NULL;
     g_input_ctx = NULL;
     input_fini(input_ctx);
-    audio_fini(audio_ctx);
-    video_fini(video_ctx);
-    SS4S_PlayerClose(ss4s_player);
-    SS4S_Quit();
+    if (ss4s_ready)
+        SS4S_Quit();
 
-cleanup_sdl:
     SDL_DestroyRenderer(g_renderer);
     SDL_DestroyWindow(g_window);
     SDL_Quit();

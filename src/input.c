@@ -203,6 +203,8 @@ struct InputContext {
 
     pthread_t     reader_thread;
     volatile bool running;
+    volatile bool menu_keys;     // pad drives an app menu: buttons become key events
+    uint32_t menu_buttons;       // buttons held at the last menu check
 
     ChiakiSession *session;
 };
@@ -796,6 +798,37 @@ static void hotplug_rescan(InputContext *ctx)
     if (added) ds5_triggers_off(ctx);
 }
 
+// While an app menu is open, newly pressed D-pad, Cross and Circle become
+// arrow, Enter and Escape key events for it (from evdev or hidraw alike).
+static void menu_keys_check(InputContext *ctx)
+{
+    static const struct { uint32_t button; SDL_Keycode key; } map[] = {
+        { CHIAKI_CONTROLLER_BUTTON_DPAD_UP,    SDLK_UP },
+        { CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN,  SDLK_DOWN },
+        { CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT,  SDLK_LEFT },
+        { CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT, SDLK_RIGHT },
+        { CHIAKI_CONTROLLER_BUTTON_CROSS,      SDLK_RETURN },
+        { CHIAKI_CONTROLLER_BUTTON_MOON,       SDLK_ESCAPE },
+    };
+    pthread_mutex_lock(&ctx->state_mutex);
+    uint32_t held = ctx->state.buttons;
+    uint32_t pressed = held & ~ctx->menu_buttons;
+    ctx->menu_buttons = held;
+    pthread_mutex_unlock(&ctx->state_mutex);
+    if (!ctx->menu_keys)
+        return;
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (!(pressed & map[i].button))
+            continue;
+        SDL_Event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = SDL_KEYDOWN;
+        ev.key.state = SDL_PRESSED;
+        ev.key.keysym.sym = map[i].key;
+        SDL_PushEvent(&ev);
+    }
+}
+
 static void *evdev_reader(void *arg)
 {
     InputContext *ctx = (InputContext *)arg;
@@ -836,6 +869,7 @@ static void *evdev_reader(void *arg)
             }
         }
 
+        menu_keys_check(ctx);
         haptics_idle_check(ctx);
         hid_ownership_update(ctx);
         hotplug_rescan(ctx);
@@ -1572,6 +1606,12 @@ static void haptics_idle_check(InputContext *ctx)
     haptics_stats_log(ctx);
 }
 
+void input_set_menu_keys(InputContext *ctx, bool on)
+{
+    if (ctx)
+        ctx->menu_keys = on;
+}
+
 void input_set_session(InputContext *ctx, ChiakiSession *session)
 {
     if (!ctx) return;
@@ -1595,6 +1635,13 @@ void input_set_session(InputContext *ctx, ChiakiSession *session)
         pthread_mutex_unlock(&ctx->state_mutex);
     }
     ctx->session = session;
+    if (session) {
+        // A new session starts from idle: send what is held down now.
+        pthread_mutex_lock(&ctx->state_mutex);
+        ChiakiControllerState snap = ctx->state;
+        pthread_mutex_unlock(&ctx->state_mutex);
+        chiaki_session_set_controller_state(session, &snap);
+    }
 }
 
 void input_fini(InputContext *ctx)

@@ -1004,6 +1004,11 @@ static void ui_render_settings_screen(SDL_Renderer *r,
 
 void ui_render_loading(SDL_Renderer *r, const char *base_text)
 {
+    ui_render_status(r, base_text, "Please wait");
+}
+
+void ui_render_status(SDL_Renderer *r, const char *base_text, const char *detail)
+{
     int sw = SCREEN_W, sh = SCREEN_H;
     (void)SDL_GetRendererOutputSize(r, &sw, &sh);
 
@@ -1055,7 +1060,113 @@ void ui_render_loading(SDL_Renderer *r, const char *base_text)
 
     /* Subtitle */
     set_color(r, COL_TEXT_DIM);
-    draw_text_centered(r, cx, cy + 116, "Please wait", 2);
+    draw_text_centered(r, cx, cy + 116, detail ? detail : "", 2);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * Console login passcode prompt
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+#define PIN_DIGITS 4
+
+static void render_pin_prompt(SDL_Renderer *r, bool incorrect, int entered, int focus)
+{
+    int sw = SCREEN_W, sh = SCREEN_H;
+    (void)SDL_GetRendererOutputSize(r, &sw, &sh);
+    int cx = sw / 2;
+
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+    set_color(r, COL_BG);
+    fill_rect(r, 0, 0, sw, sh);
+    set_color(r, COL_ACCENT);
+    fill_rect(r, 0, 0, sw, 6);
+
+    set_color(r, COL_TEXT);
+    draw_text_centered(r, cx, 150, "Enter your PS5 login passcode", 4);
+    if (incorrect) {
+        set_color(r, COL_ERROR);
+        draw_text_centered(r, cx, 210, "Incorrect passcode, try again", 2);
+    } else {
+        set_color(r, COL_TEXT_DIM);
+        draw_text_centered(r, cx, 210, "The console asks for it before it can stream", 2);
+    }
+
+    /* Entered digits are shown as filled boxes only. */
+    const int BW = 72, BGAP = 20;
+    int bx = cx - (PIN_DIGITS * BW + (PIN_DIGITS - 1) * BGAP) / 2;
+    for (int i = 0; i < PIN_DIGITS; i++) {
+        set_color(r, COL_CARD);
+        fill_rounded_rect(r, bx + i * (BW + BGAP), 270, BW, BW, 10);
+        if (i < entered) {
+            set_color(r, COL_TEXT);
+            fill_rounded_rect(r, bx + i * (BW + BGAP) + 24, 270 + 24, 24, 24, 12);
+        }
+    }
+
+    static const char *KEYS[12] = {
+        "1","2","3","4","5","6","7","8","9","DEL","0","Cancel"
+    };
+    const int KW = 160, KH = 72, KGAP = 14, COLS = 3;
+    int kx0 = cx - (COLS * KW + (COLS - 1) * KGAP) / 2;
+    for (int i = 0; i < 12; i++) {
+        int row = i / COLS, col = i % COLS;
+        draw_button(r, kx0 + col * (KW + KGAP), 400 + row * (KH + KGAP), KW, KH,
+                    KEYS[i], focus == i, true);
+    }
+
+    set_color(r, COL_TEXT_FAINT);
+    draw_text_centered(r, cx, 400 + 4 * (KH + KGAP) + 20,
+                       "Number keys or arrows + OK.  BACK cancels.", 2);
+}
+
+UIResult ui_run_pin_prompt(SDL_Renderer *renderer, bool incorrect, char pin[4],
+                           bool (*should_abort)(void))
+{
+    int entered = 0;
+    int focus = 0;               /* keypad index 0..11 */
+    UIResult result = UI_RESULT_ERROR;
+
+    { SDL_Event _d; while (SDL_PollEvent(&_d)) {} }   /* drop keys pressed before the prompt */
+
+    while (!should_abort()) {
+        SDL_Event ev;
+        int digit = -1;
+        bool del = false, cancel = false;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) { cancel = true; break; }
+            if (ev.type != SDL_KEYDOWN) continue;
+            SDL_Keycode sym = ev.key.keysym.sym;
+            if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK) { cancel = true; break; }
+            if (sym >= SDLK_0 && sym <= SDLK_9)            digit = (int)(sym - SDLK_0);
+            else if (sym >= SDLK_KP_1 && sym <= SDLK_KP_9) digit = (int)(sym - SDLK_KP_1) + 1;
+            else if (sym == SDLK_KP_0)                     digit = 0;
+            else if (sym == SDLK_BACKSPACE)                del = true;
+            else if (sym == SDLK_UP    && focus >= 3)      focus -= 3;
+            else if (sym == SDLK_DOWN  && focus < 9)       focus += 3;
+            else if (sym == SDLK_LEFT  && focus % 3 > 0)   focus--;
+            else if (sym == SDLK_RIGHT && focus % 3 < 2)   focus++;
+            else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) {
+                if (focus < 9)        digit = focus + 1;
+                else if (focus == 9)  del = true;
+                else if (focus == 10) digit = 0;
+                else                  cancel = true;
+            }
+            if (digit >= 0 || del) break;
+        }
+        if (cancel) { result = UI_RESULT_QUIT; break; }
+        if (del && entered > 0)
+            entered--;
+        if (digit >= 0 && entered < PIN_DIGITS)
+            pin[entered++] = (char)('0' + digit);
+        if (entered == PIN_DIGITS) { result = UI_RESULT_CONNECT; break; }
+
+        render_pin_prompt(renderer, incorrect, entered, focus);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+    if (result != UI_RESULT_CONNECT)
+        memset(pin, 0, PIN_DIGITS);
+    return result;
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1360,7 +1471,7 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
  * ══════════════════════════════════════════════════════════════════════════ */
 
 UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
-                             const char *config_path, ChiakiLog *log)
+                             const char *config_path, ChiakiLog *log, const char *notice)
 {
     (void)log;
 
@@ -1376,6 +1487,8 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
     int  focus   = 0;
     bool editing = false;
     char msg[256] = {0};
+    if (notice)
+        snprintf(msg, sizeof(msg), "%s", notice);
 
     /* Start with Connect focused if already ready */
     if (ui_valid_ipv4(ip) && ui_has_keys(cfg))
@@ -1392,8 +1505,6 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
         auto_deadline = SDL_GetTicks() + (Uint32)cfg->auto_connect_delay_ms;
         app_log("[UI] Auto-connect to %s in %d ms (any input cancels)\n", ip, cfg->auto_connect_delay_ms);
     }
-
-    SDL_StartTextInput();
 
     while (1) {
         /* Build lightweight debug status string */

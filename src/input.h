@@ -14,6 +14,10 @@ void          input_fini(InputContext *ctx);
 // Call this after chiaki_session_start() succeeds.
 void input_set_session(InputContext *ctx, ChiakiSession *session);
 
+// While on, D-pad, Cross and Circle presses are sent to the app as arrow,
+// Enter and Escape key events (for menus shown while no session is attached).
+void input_set_menu_keys(InputContext *ctx, bool on);
+
 // CHIAKI_EVENT_RUMBLE: left = strong motor, right = weak motor, 0-255. 0,0 stops.
 void input_set_rumble(InputContext *ctx, uint8_t left, uint8_t right);
 
