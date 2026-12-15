@@ -12,1204 +12,341 @@
 #include "config_import.h"
 #include "app_log.h"
 #include <chiaki/log.h>
-
-/* ── Layout ──────────────────────────────────────────────────────────────────
- * Two-panel layout:
- *   Header band (full width, top)
- *   Left  panel — step guide + instructions
- *   Right panel — IP input + action buttons / keypad
- *   Status row  — config state pills
- *   Footer bar  — navigation hints
- */
-
-#define SCREEN_W    1920
-#define SCREEN_H    1080
-
-/* Header */
-#define HDR_Y       24
-#define HDR_H       72
-
-/* Content panels (below header) */
-#define CONTENT_Y   (HDR_Y + HDR_H + 20)   /* 116 */
-#define CONTENT_H   724
-
-#define LEFT_X      60
-#define LEFT_W      680
-#define DIVIDER_X   (LEFT_X + LEFT_W + 12)
-#define RIGHT_X     (DIVIDER_X + 12)
-#define RIGHT_W     (SCREEN_W - RIGHT_X - 60)
-
-/* Footer */
-#define FOOTER_Y    (CONTENT_Y + CONTENT_H + 22)   /* 862 */
-#define FOOTER_H    62
-
-/* webOS remote keys we can actually use inside this native SDL UI.
- * BACK is often intercepted by webOS before SDL sees it on newer TVs,
- * so RED is offered as an in-app fallback "Return" key. */
 #define WEBOS_KEY_BACK 1073742094
-#define WEBOS_KEY_RED  403
-
-/* ── Colour palette (R,G,B,A) ─────────────────────────────────────────────── */
-
-/* Backgrounds */
-#define COL_BG              0x04, 0x07, 0x12, 0xff   /* deep navy */
-#define COL_BG_DEEPER       0x02, 0x04, 0x0c, 0xff   /* header overlay */
-#define COL_PANEL           0x09, 0x11, 0x28, 0xff   /* panels / footer */
-#define COL_ELEVATED        0x0d, 0x17, 0x32, 0xff   /* right panel */
-#define COL_CARD            0x14, 0x20, 0x44, 0xff   /* button / input BG */
-#define COL_CODE_BG         0x07, 0x0e, 0x22, 0xff   /* code block BG */
-
-/* Accent */
-#define COL_ACCENT          0x00, 0x72, 0xff, 0xff   /* PlayStation blue */
-#define COL_ACCENT_MID      0x00, 0x48, 0xc0, 0xff
-#define COL_ACCENT_DARK     0x00, 0x2e, 0x82, 0xff
-
-/* Semantic */
-#define COL_SUCCESS         0x00, 0xb8, 0x58, 0xff
-#define COL_SUCCESS_BG      0x00, 0x28, 0x14, 0xff
-#define COL_WARNING         0xf8, 0x9c, 0x1c, 0xff
-#define COL_WARNING_BG      0x30, 0x1e, 0x04, 0xff
-#define COL_ERROR           0xff, 0x44, 0x50, 0xff
-#define COL_ERROR_BG        0x30, 0x08, 0x0c, 0xff
-
-/* Borders */
-#define COL_BORDER          0x1c, 0x2c, 0x58, 0xff
-#define COL_BORDER_DIM      0x10, 0x18, 0x36, 0xff
-
-/* Text */
-#define COL_TEXT            0xec, 0xf2, 0xff, 0xff
-#define COL_TEXT_DIM        0x78, 0x8c, 0xb8, 0xff
-#define COL_TEXT_FAINT      0x3c, 0x4c, 0x78, 0xff
-#define COL_TEXT_CODE       0x48, 0xcc, 0xff, 0xff
-
-/* ── Minimal 5×7 pixel font (printable ASCII 0x20–0x7e) ──────────────────── */
-
-static const uint8_t FONT_DATA[][5] = {
-    {0x00,0x00,0x00,0x00,0x00}, // 0x20 space
-    {0x00,0x00,0x5f,0x00,0x00}, // !
-    {0x00,0x07,0x00,0x07,0x00}, // "
-    {0x14,0x7f,0x14,0x7f,0x14}, // #
-    {0x24,0x2a,0x7f,0x2a,0x12}, // $
-    {0x23,0x13,0x08,0x64,0x62}, // %
-    {0x36,0x49,0x55,0x22,0x50}, // &
-    {0x00,0x05,0x03,0x00,0x00}, // '
-    {0x00,0x1c,0x22,0x41,0x00}, // (
-    {0x00,0x41,0x22,0x1c,0x00}, // )
-    {0x08,0x2a,0x1c,0x2a,0x08}, // *
-    {0x08,0x08,0x3e,0x08,0x08}, // +
-    {0x00,0x50,0x30,0x00,0x00}, // ,
-    {0x08,0x08,0x08,0x08,0x08}, // -
-    {0x00,0x60,0x60,0x00,0x00}, // .
-    {0x20,0x10,0x08,0x04,0x02}, // /
-    {0x3e,0x51,0x49,0x45,0x3e}, // 0
-    {0x00,0x42,0x7f,0x40,0x00}, // 1
-    {0x42,0x61,0x51,0x49,0x46}, // 2
-    {0x21,0x41,0x45,0x4b,0x31}, // 3
-    {0x18,0x14,0x12,0x7f,0x10}, // 4
-    {0x27,0x45,0x45,0x45,0x39}, // 5
-    {0x3c,0x4a,0x49,0x49,0x30}, // 6
-    {0x01,0x71,0x09,0x05,0x03}, // 7
-    {0x36,0x49,0x49,0x49,0x36}, // 8
-    {0x06,0x49,0x49,0x29,0x1e}, // 9
-    {0x00,0x36,0x36,0x00,0x00}, // :
-    {0x00,0x56,0x36,0x00,0x00}, // ;
-    {0x08,0x14,0x22,0x41,0x00}, // <
-    {0x14,0x14,0x14,0x14,0x14}, // =
-    {0x00,0x41,0x22,0x14,0x08}, // >
-    {0x02,0x01,0x51,0x09,0x06}, // ?
-    {0x32,0x49,0x79,0x41,0x3e}, // @
-    {0x7e,0x11,0x11,0x11,0x7e}, // A
-    {0x7f,0x49,0x49,0x49,0x36}, // B
-    {0x3e,0x41,0x41,0x41,0x22}, // C
-    {0x7f,0x41,0x41,0x22,0x1c}, // D
-    {0x7f,0x49,0x49,0x49,0x41}, // E
-    {0x7f,0x09,0x09,0x09,0x01}, // F
-    {0x3e,0x41,0x49,0x49,0x7a}, // G
-    {0x7f,0x08,0x08,0x08,0x7f}, // H
-    {0x00,0x41,0x7f,0x41,0x00}, // I
-    {0x20,0x40,0x41,0x3f,0x01}, // J
-    {0x7f,0x08,0x14,0x22,0x41}, // K
-    {0x7f,0x40,0x40,0x40,0x40}, // L
-    {0x7f,0x02,0x0c,0x02,0x7f}, // M
-    {0x7f,0x04,0x08,0x10,0x7f}, // N
-    {0x3e,0x41,0x41,0x41,0x3e}, // O
-    {0x7f,0x09,0x09,0x09,0x06}, // P
-    {0x3e,0x41,0x51,0x21,0x5e}, // Q
-    {0x7f,0x09,0x19,0x29,0x46}, // R
-    {0x46,0x49,0x49,0x49,0x31}, // S
-    {0x01,0x01,0x7f,0x01,0x01}, // T
-    {0x3f,0x40,0x40,0x40,0x3f}, // U
-    {0x1f,0x20,0x40,0x20,0x1f}, // V
-    {0x3f,0x40,0x38,0x40,0x3f}, // W
-    {0x63,0x14,0x08,0x14,0x63}, // X
-    {0x07,0x08,0x70,0x08,0x07}, // Y
-    {0x61,0x51,0x49,0x45,0x43}, // Z
-    {0x00,0x7f,0x41,0x41,0x00}, // [
-    {0x02,0x04,0x08,0x10,0x20}, /* \ */
-    {0x00,0x41,0x41,0x7f,0x00}, // ]
-    {0x04,0x02,0x01,0x02,0x04}, // ^
-    {0x40,0x40,0x40,0x40,0x40}, // _
-    {0x00,0x01,0x02,0x04,0x00}, // `
-    {0x20,0x54,0x54,0x54,0x78}, // a
-    {0x7f,0x48,0x44,0x44,0x38}, // b
-    {0x38,0x44,0x44,0x44,0x20}, // c
-    {0x38,0x44,0x44,0x48,0x7f}, // d
-    {0x38,0x54,0x54,0x54,0x18}, // e
-    {0x08,0x7e,0x09,0x01,0x02}, // f
-    {0x0c,0x52,0x52,0x52,0x3e}, // g
-    {0x7f,0x08,0x04,0x04,0x78}, // h
-    {0x00,0x44,0x7d,0x40,0x00}, // i
-    {0x20,0x40,0x44,0x3d,0x00}, // j
-    {0x7f,0x10,0x28,0x44,0x00}, // k
-    {0x00,0x41,0x7f,0x40,0x00}, // l
-    {0x7c,0x04,0x18,0x04,0x78}, // m
-    {0x7c,0x08,0x04,0x04,0x78}, // n
-    {0x38,0x44,0x44,0x44,0x38}, // o
-    {0x7c,0x14,0x14,0x14,0x08}, // p
-    {0x08,0x14,0x14,0x18,0x7c}, // q
-    {0x7c,0x08,0x04,0x04,0x08}, // r
-    {0x48,0x54,0x54,0x54,0x20}, // s
-    {0x04,0x3f,0x44,0x40,0x20}, // t
-    {0x3c,0x40,0x40,0x20,0x7c}, // u
-    {0x1c,0x20,0x40,0x20,0x1c}, // v
-    {0x3c,0x40,0x30,0x40,0x3c}, // w
-    {0x44,0x28,0x10,0x28,0x44}, // x
-    {0x0c,0x50,0x50,0x50,0x3c}, // y
-    {0x44,0x64,0x54,0x4c,0x44}, // z
-    {0x00,0x08,0x36,0x41,0x00}, // {
-    {0x00,0x00,0x7f,0x00,0x00}, // |
-    {0x00,0x41,0x36,0x08,0x00}, // }
-    {0x10,0x08,0x08,0x10,0x08}, // ~
-};
-
-/* ── Primitive drawing helpers ───────────────────────────────────────────── */
-
-static void set_color(SDL_Renderer *r, int R, int G, int B, int A)
-{
-    SDL_SetRenderDrawColor(r, R, G, B, A);
-}
-
-static void fill_rect(SDL_Renderer *r, int x, int y, int w, int h)
-{
-    SDL_Rect rect = {x, y, w, h};
-    SDL_RenderFillRect(r, &rect);
-}
-
-static void draw_rect_outline(SDL_Renderer *r, int x, int y, int w, int h)
-{
-    SDL_Rect rect = {x, y, w, h};
-    SDL_RenderDrawRect(r, &rect);
-}
-
-static void draw_glyph(SDL_Renderer *r, int x, int y, uint8_t ch, int scale)
-{
-    if (ch < 0x20 || ch > 0x7e) return;
-    const uint8_t *col = FONT_DATA[ch - 0x20];
-    for (int cx = 0; cx < 5; cx++)
-        for (int cy = 0; cy < 7; cy++)
-            if (col[cx] & (1 << cy))
-                fill_rect(r, x + cx * scale, y + cy * scale, scale, scale);
-}
-
-static void draw_text(SDL_Renderer *r, int x, int y, const char *text, int scale)
-{
-    int ox = x;
-    for (const char *p = text; *p; p++) {
-        if (*p == '\n') { x = ox; y += 9 * scale; continue; }
-        draw_glyph(r, x, y, (uint8_t)*p, scale);
-        x += 6 * scale;
-    }
-}
-
-static int text_width(const char *text, int scale)
-{
-    int w = 0;
-    for (const char *p = text; *p && *p != '\n'; p++)
-        w += 6 * scale;
-    return w;
-}
-
-static void draw_text_centered(SDL_Renderer *r, int cx, int y,
-                                const char *text, int scale)
-{
-    draw_text(r, cx - text_width(text, scale) / 2, y, text, scale);
-}
-
-/* Rounded rect — two overlapping bars forming a cross with clipped corners */
-static void fill_rounded_rect(SDL_Renderer *r, int x, int y, int w, int h, int radius)
-{
-    if (radius * 2 >= w) radius = w / 2 - 1;
-    if (radius * 2 >= h) radius = h / 2 - 1;
-    fill_rect(r, x + radius, y,          w - radius * 2, h);
-    fill_rect(r, x,          y + radius, w,              h - radius * 2);
-}
-
-/* Filled horizontal line (1px tall) */
-static void hline(SDL_Renderer *r, int x, int y, int w)
-{
-    fill_rect(r, x, y, w, 1);
-}
-
-/* ── Code block ─────────────────────────────────────────────────────────── */
-
-static void draw_code_block(SDL_Renderer *r, int x, int y, int w,
-                             const char *text, int scale)
-{
-    int lines = 1;
-    for (const char *p = text; *p; p++) if (*p == '\n') lines++;
-    int h = lines * 9 * scale + 20;
-
-    set_color(r, COL_CODE_BG);
-    fill_rounded_rect(r, x, y, w, h, 8);
-    set_color(r, COL_ACCENT_DARK);
-    fill_rect(r, x, y, 4, h);
-    set_color(r, COL_TEXT_CODE);
-    draw_text(r, x + 16, y + 10, text, scale);
-}
-
-/* ── Step progress badge ────────────────────────────────────────────────── */
-
-/* Draw a single numbered step badge (44×44) at top-left corner (bx, by).
- * done   = step completed  → green fill, "OK" label
- * active = current step    → blue fill, white number
- * else   = future step     → dim border, dim number
- */
-static void draw_step_badge(SDL_Renderer *r, int bx, int by, int size,
-                             int num, bool done, bool active)
-{
-    int radius = size / 5;
-
-    /* Badge fill */
-    if (done) {
-        set_color(r, COL_SUCCESS);
-    } else if (active) {
-        set_color(r, COL_ACCENT);
-    } else {
-        set_color(r, COL_BORDER_DIM);
-    }
-    fill_rounded_rect(r, bx, by, size, size, radius);
-
-    /* Inner border highlight for active */
-    if (active) {
-        set_color(r, 0x40, 0x90, 0xff, 0xff);
-        fill_rounded_rect(r, bx + 2, by + 2, size - 4, size - 4, radius - 1);
-        set_color(r, COL_ACCENT);
-        fill_rounded_rect(r, bx + 3, by + 3, size - 6, size - 6, radius - 2);
-    }
-
-    /* Content text — vertically centred */
-    int text_y = by + (size - 14) / 2;  /* 14 = 7 * scale2 */
-    if (done) {
-        set_color(r, 0x00, 0x20, 0x0c, 0xff);
-        draw_text_centered(r, bx + size / 2, text_y, "OK", 2);
-    } else {
-        set_color(r, active ? COL_TEXT : COL_TEXT_FAINT);
-        char s[2] = { '0' + (char)num, '\0' };
-        draw_text_centered(r, bx + size / 2, text_y, s, 2);
-    }
-}
-
-/* ── Status pill ────────────────────────────────────────────────────────── */
-
-static int draw_status_pill(SDL_Renderer *r, int x, int y,
-                             const char *label, bool ok)
-{
-    int tw = text_width(label, 2);
-    int pw = tw + 28;
-    int ph = 34;
-
-    if (ok) {
-        set_color(r, COL_SUCCESS_BG);
-        fill_rounded_rect(r, x, y, pw, ph, ph / 2);
-        set_color(r, COL_SUCCESS);
-        fill_rect(r, x + 6, y + ph/2 - 1, 8, 2);  /* mini tick left */
-        draw_text(r, x + 18, y + (ph - 14) / 2, label, 2);
-    } else {
-        set_color(r, COL_ERROR_BG);
-        fill_rounded_rect(r, x, y, pw, ph, ph / 2);
-        set_color(r, COL_ERROR);
-        draw_text(r, x + 14, y + (ph - 14) / 2, label, 2);
-    }
-    return pw + 12;
-}
-
-/* ── Button ─────────────────────────────────────────────────────────────── */
-
-static void draw_button(SDL_Renderer *r, int x, int y, int w, int h,
-                        const char *label, bool focused, bool enabled)
-{
-    int radius = 10;
-    int text_y = y + (h - 14) / 2;
-
-    if (!enabled) {
-        /* Disabled — very faint */
-        set_color(r, COL_BORDER_DIM);
-        fill_rounded_rect(r, x, y, w, h, radius);
-        set_color(r, COL_TEXT_FAINT);
-        draw_text_centered(r, x + w / 2, text_y, label, 2);
-        return;
-    }
-
-    if (focused) {
-        /* Focused — solid accent fill with subtle top highlight */
-        set_color(r, COL_ACCENT);
-        fill_rounded_rect(r, x, y, w, h, radius);
-        /* Subtle top sheen */
-        set_color(r, 0x40, 0x90, 0xff, 0xff);
-        fill_rounded_rect(r, x + 2, y + 2, w - 4, h / 3, radius - 1);
-        set_color(r, COL_ACCENT);
-        fill_rounded_rect(r, x + 2, y + h / 4, w - 4, h / 2, radius - 1);
-        /* White text */
-        set_color(r, COL_TEXT);
-        draw_text_centered(r, x + w / 2, text_y, label, 2);
-        /* Bottom accent line */
-        set_color(r, 0x60, 0xa8, 0xff, 0xff);
-        hline(r, x + radius, y + h - 3, w - radius * 2);
-    } else {
-        /* Normal enabled */
-        set_color(r, COL_CARD);
-        fill_rounded_rect(r, x, y, w, h, radius);
-        set_color(r, COL_BORDER);
-        draw_rect_outline(r, x, y, w, h);
-        set_color(r, COL_TEXT);
-        draw_text_centered(r, x + w / 2, text_y, label, 2);
-    }
-}
-
-/* ── Input box ──────────────────────────────────────────────────────────── */
-
-static void draw_input_box(SDL_Renderer *r, int x, int y, int w, int h,
-                           const char *text, int cursor, bool focused)
-{
-    int radius = 10;
-
-    /* Background */
-    set_color(r, COL_CODE_BG);
-    fill_rounded_rect(r, x, y, w, h, radius);
-
-    /* Border — thicker + brighter when focused */
-    if (focused) {
-        set_color(r, COL_ACCENT);
-        draw_rect_outline(r, x,     y,     w,     h);
-        draw_rect_outline(r, x + 1, y + 1, w - 2, h - 2);
-    } else {
-        set_color(r, COL_BORDER);
-        draw_rect_outline(r, x, y, w, h);
-    }
-
-    int scale = 3;
-    int ty = y + (h - 7 * scale) / 2;
-    int tx = x + 20;
-
-    if (text && text[0]) {
-        set_color(r, COL_TEXT);
-        draw_text(r, tx, ty, text, scale);
-    } else {
-        set_color(r, COL_TEXT_FAINT);
-        draw_text(r, tx, ty, "192.168.x.x", scale);
-    }
-
-    /* Blinking cursor */
-    if (focused && ((SDL_GetTicks() / 500) % 2) == 0) {
-        int cx = tx + cursor * (6 * scale);
-        set_color(r, COL_TEXT);
-        fill_rect(r, cx, ty, 2, 7 * scale);
-    }
-}
-
-/* ── Profile list ───────────────────────────────────────────────────────── */
-
-#define PROFILE_FOCUS     20   /* focus of the first profile row */
-#define PROFILE_ROWS_MAX  4    /* rows shown at a time */
-
-static const char *profile_name(const AppConfig *cfg, int i, char *buf, size_t len)
-{
-    const char *name = cfg->profiles[i].name;
-    if (name && name[0]) snprintf(buf, len, "%s", name);
-    else                 snprintf(buf, len, "Profile %d", i + 1);
-    return buf;
-}
-
-/* ── Setup screen ───────────────────────────────────────────────────────── */
-
-static void render_setup_screen(SDL_Renderer *r, const AppConfig *cfg,
-                                const char *status,
-                                const char *ip, int focus,
-                                const char *msg,
-                                bool has_keys,
-                                bool can_import,
-                                bool can_connect,
-                                bool show_keypad)
-{
-    /* Determine current step (1-3) for progress display */
-    int step;
-    if (can_connect)        step = 3;   /* everything ready */
-    else if (has_keys)      step = 2;   /* have keys, need valid IP */
-    else                    step = 1;   /* need keys first */
-
-    /* ── Background ──────────────────────────────────────────────────────── */
-    set_color(r, COL_BG);
-    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H);
-
-    /* Very top vignette */
-    set_color(r, COL_BG_DEEPER);
-    fill_rect(r, 0, 0, SCREEN_W, 60);
-
-    /* ── Header band ─────────────────────────────────────────────────────── */
-    set_color(r, COL_PANEL);
-    fill_rect(r, 0, HDR_Y, SCREEN_W, HDR_H);
-
-    /* Bottom border of header */
-    set_color(r, COL_BORDER_DIM);
-    hline(r, 0, HDR_Y + HDR_H - 1, SCREEN_W);
-
-    /* Left PS blue accent bar */
-    set_color(r, COL_ACCENT);
-    fill_rect(r, 0, HDR_Y, 8, HDR_H);
-
-    /* App name */
-    set_color(r, COL_TEXT);
-    draw_text(r, 36, HDR_Y + 10, "CHIAKI", 4);
-
-    /* Subtitle */
-    set_color(r, COL_TEXT_DIM);
-    draw_text(r, 36, HDR_Y + 50, "PS5 Remote Play for webOS", 2);
-
-    /* Right side: connection readiness */
-    if (can_connect) {
-        char ps5str[80];
-        snprintf(ps5str, sizeof(ps5str), "PS5:  %s", ip ? ip : "");
-        int sw = text_width(ps5str, 2);
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, SCREEN_W - sw - 48, HDR_Y + 14, ps5str, 2);
-        set_color(r, COL_SUCCESS);
-        draw_text(r, SCREEN_W - text_width("Ready to connect", 2) - 48,
-                  HDR_Y + 42, "Ready to connect", 2);
-    } else {
-        set_color(r, COL_TEXT_FAINT);
-        draw_text(r, SCREEN_W - text_width("Setup required", 2) - 48,
-                  HDR_Y + 28, "Setup required", 2);
-    }
-
-    /* ── Left panel ──────────────────────────────────────────────────────── */
-    set_color(r, COL_PANEL);
-    fill_rounded_rect(r, LEFT_X, CONTENT_Y, LEFT_W, CONTENT_H, 14);
-
-    /* Left accent strip */
-    set_color(r, COL_ACCENT_DARK);
-    fill_rect(r, LEFT_X, CONTENT_Y + 14, 4, CONTENT_H - 28);
-    set_color(r, COL_ACCENT);
-    /* Highlight the strip portion matching current step */
-    int strip_seg = (CONTENT_H - 28) / 3;
-    fill_rect(r, LEFT_X, CONTENT_Y + 14 + (step - 1) * strip_seg, 4, strip_seg);
-
-    /* ── Step progress row (inside left panel) ───────────────────────────── */
-    const int BADGE_SZ = 44;
-    const int STEP_Y   = CONTENT_Y + 32;
-
-    /* Three badge centre-x positions within the left panel */
-    static const int STEP_OFFSETS[3] = { 110, 340, 570 };
-
-    /* Connecting lines between badges */
-    for (int i = 0; i < 2; i++) {
-        int lx1 = LEFT_X + STEP_OFFSETS[i] + BADGE_SZ / 2;
-        int lx2 = LEFT_X + STEP_OFFSETS[i + 1] - BADGE_SZ / 2;
-        int ly  = STEP_Y + BADGE_SZ / 2;
-        /* Base line */
-        set_color(r, COL_BORDER_DIM);
-        fill_rect(r, lx1, ly - 1, lx2 - lx1, 3);
-        /* Progress overlay */
-        if (i + 2 <= step) {
-            set_color(r, (step == 3) ? COL_SUCCESS : COL_ACCENT_MID);
-            fill_rect(r, lx1, ly - 1, lx2 - lx1, 3);
-        }
-    }
-
-    /* Step badges */
-    static const char *STEP_LABELS[3] = { "GET KEYS", "PS5 IP", "CONNECT" };
-    for (int i = 0; i < 3; i++) {
-        bool done   = (i + 1 < step);
-        bool active = (i + 1 == step);
-        int bx = LEFT_X + STEP_OFFSETS[i] - BADGE_SZ / 2;
-        draw_step_badge(r, bx, STEP_Y, BADGE_SZ, i + 1, done, active);
-        /* Label below */
-        set_color(r,
-            done   ? COL_SUCCESS :
-            active ? COL_TEXT    : COL_TEXT_FAINT);
-        draw_text_centered(r, LEFT_X + STEP_OFFSETS[i],
-                           STEP_Y + BADGE_SZ + 8, STEP_LABELS[i], 1);
-    }
-
-    /* Divider below step row */
-    set_color(r, COL_BORDER_DIM);
-    hline(r, LEFT_X + 20, STEP_Y + BADGE_SZ + 28, LEFT_W - 40);
-
-    /* ── Step-specific instructions ──────────────────────────────────────── */
-    int ix = LEFT_X + 22;
-    int iy = STEP_Y + BADGE_SZ + 46;
-    int iw = LEFT_W - 44;
-
-    if (step == 1) {
-        set_color(r, COL_ACCENT);
-        draw_text(r, ix, iy, "Import chiaki-ng settings", 2);
-        iy += 32;
-
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "On your PC:", 2);
-        iy += 22;
-
-        set_color(r, COL_TEXT);
-        draw_text(r, ix + 14, iy, "1. Open chiaki-ng on computer", 2); iy += 20;
-        draw_text(r, ix + 14, iy, "2. Settings -> Config -> Export Settings To File", 2); iy += 20;
-        draw_text(r, ix + 14, iy, "3. Save chiaki-ng-Default.ini", 2); iy += 32;
-
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "Copy to the TV via ADB:", 2); iy += 22;
-
-        draw_code_block(r, ix, iy, iw,
-            "adb push chiaki-ng-Default.ini \\\n"
-            " /media/developer/apps/usr/palm/\n"
-            " applications/org.homebrew.chiaki/", 2);
-        iy += 114;
-
-		set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "Or use WebOS Dev Manager for copying file to:", 2); iy += 22;
-		
-		draw_code_block(r, ix, iy, iw,
-            " /media/developer/apps/usr/palm/\n"
-            " applications/org.homebrew.chiaki/", 2);
-        iy += 114;
-
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "Then on this screen:", 2); iy += 22;
-        set_color(r, COL_TEXT);
-        draw_text(r, ix + 14, iy, "1. Enter your PS5 IP address", 2); iy += 20;
-        draw_text(r, ix + 14, iy, "2. Press  Import Config", 2);
-
-    } else if (step == 2) {
-        set_color(r, COL_ACCENT);
-        draw_text(r, ix, iy, "Enter your PS5 IP address", 2);
-        iy += 32;
-
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "Find it on your PS5:", 2);
-        iy += 22;
-
-        set_color(r, COL_TEXT);
-        draw_text(r, ix + 14, iy, "Settings", 2); iy += 18;
-        draw_text(r, ix + 22, iy, "-> Network", 2); iy += 18;
-        draw_text(r, ix + 30, iy, "-> Connection Status", 2); iy += 18;
-        draw_text(r, ix + 38, iy, "-> View Connection Status", 2); iy += 30;
-
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "Look for  IP Address:", 2); iy += 22;
-        draw_code_block(r, ix, iy, iw, "e.g.  192.168.1.50", 2);
-        iy += 52;
-
-        /* Keys status — already done at this point */
-        set_color(r, COL_SUCCESS);
-        draw_text(r, ix, iy, "Registration keys: OK", 2); iy += 22;
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "Just need a valid IP to connect.", 2);
-
-    } else {
-        /* Step 3 — ready */
-        set_color(r, COL_ACCENT);
-        draw_text(r, ix, iy, "Ready to stream", 2);
-        iy += 32;
-
-        set_color(r, COL_SUCCESS);
-        draw_text(r, ix, iy, "Registration keys:  OK", 2); iy += 24;
-
-        char ip_line[80];
-        snprintf(ip_line, sizeof(ip_line), "PS5 IP address:     %s", ip ? ip : "?");
-        draw_text(r, ix, iy, ip_line, 2); iy += 24;
-
-        if (cfg->profile_count > 1) {
-            char name[40], line[64];
-            snprintf(line, sizeof(line), "Profile:            %s",
-                     profile_name(cfg, cfg->profile, name, sizeof(name)));
-            draw_text(r, ix, iy, line, 2); iy += 24;
-        }
-        iy += 16;
-
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, ix, iy, "Press  Connect  to begin streaming.", 2); iy += 22;
-        draw_text(r, ix, iy, "If wakeup is configured the PS5 will", 2); iy += 20;
-        draw_text(r, ix, iy, "wake automatically from rest mode.", 2);
-    }
-
-    /* ── Right panel ─────────────────────────────────────────────────────── */
-    set_color(r, COL_ELEVATED);
-    fill_rounded_rect(r, RIGHT_X, CONTENT_Y, RIGHT_W, CONTENT_H, 14);
-
-    /* Right panel right accent strip (subtle) */
-    set_color(r, COL_BORDER_DIM);
-    fill_rect(r, RIGHT_X + RIGHT_W - 4, CONTENT_Y + 14, 4, CONTENT_H - 28);
-
-    int rx = RIGHT_X + 52;
-    int ry = CONTENT_Y + 52;
-    int rw = RIGHT_W - 104;
-
-    /* ── IP address field ───────────────────────────────────────────────── */
-    set_color(r, COL_TEXT_DIM);
-    draw_text(r, rx, ry, "PS5 IP ADDRESS", 2);
-    ry += 26;
-
-    bool ip_box_focused = (focus == 0) || show_keypad;
-    int ip_cursor = ip ? (int)strlen(ip) : 0;
-    draw_input_box(r, rx, ry, rw, 72, ip, ip_cursor, ip_box_focused);
-    ry += 72 + 20;
-
-    if (show_keypad) {
-        /* ── On-screen numeric keypad ───────────────────────────────────── */
-        set_color(r, COL_TEXT_DIM);
-        draw_text(r, rx, ry, "ENTER IP  (arrows + OK)", 2);
-        ry += 26;
-
-        static const char *KEYS[12] = {
-            "1","2","3","4","5","6","7","8","9",".","0","DEL"
-        };
-        const int KW = 128, KH = 64, KGAP = 12, COLS = 3, ROWS = 4;
-
-        for (int i = 0; i < 12; i++) {
-            int row = i / COLS, col = i % COLS;
-            int kx = rx + col * (KW + KGAP);
-            int ky = ry + row * (KH + KGAP);
-            draw_button(r, kx, ky, KW, KH, KEYS[i], (focus == i + 1), true);
-        }
-
-        int kpad_h = ROWS * KH + (ROWS - 1) * KGAP;
-        int done_y = ry + kpad_h + 16;
-        int done_w = COLS * KW + (COLS - 1) * KGAP;
-        draw_button(r, rx, done_y, done_w, KH, "Done", (focus == 15), true);
-
-    } else {
-        /* ── Profile list ───────────────────────────────────────────────── */
-        int n = cfg->profile_count;
-        if (n > 1) {
-            set_color(r, COL_TEXT_DIM);
-            draw_text(r, rx, ry, "PROFILE", 2);
-            ry += 26;
-
-            int anchor = (focus >= PROFILE_FOCUS && focus < PROFILE_FOCUS + n)
-                       ? focus - PROFILE_FOCUS : cfg->profile;
-            int first = 0;
-            if (n > PROFILE_ROWS_MAX) {
-                first = anchor - (PROFILE_ROWS_MAX - 1);
-                if (first < 0) first = 0;
-            }
-            for (int i = first; i < n && i < first + PROFILE_ROWS_MAX; i++) {
-                char name[40];
-                const int row_h = 52;
-                draw_button(r, rx, ry, rw, row_h, profile_name(cfg, i, name, sizeof(name)),
-                            focus == PROFILE_FOCUS + i, true);
-                if (i == cfg->profile) {
-                    /* Selected profile: dot at the left */
-                    set_color(r, COL_SUCCESS);
-                    fill_rounded_rect(r, rx + 20, ry + row_h / 2 - 8, 16, 16, 8);
-                }
-                ry += row_h + 8;
-            }
-            ry += 12;
-        }
-
-        /* ── Main action buttons ────────────────────────────────────────── */
-        int btn_h = 80;
-        int btn_w = (rw - 20) / 2;
-
-        draw_button(r, rx,              ry, btn_w, btn_h, "Import Config", focus == 13, can_import);
-        draw_button(r, rx + btn_w + 20, ry, btn_w, btn_h, "Connect",       focus == 14, can_connect);
-        ry += btn_h + 16;
-
-        /* Settings — full width */
-        draw_button(r, rx, ry, rw, 60, "Settings", focus == 16, true);
-        ry += 60 + 36;
-
-        /* Contextual guidance */
-        if (step == 1 && !can_import) {
-            set_color(r, COL_TEXT_FAINT);
-            draw_text(r, rx, ry, "Enter a PS5 IP address above,", 2); ry += 20;
-            draw_text(r, rx, ry, "then press Import Config to load", 2); ry += 20;
-            draw_text(r, rx, ry, "your registration keys.", 2);
-        } else if (step == 1 && can_import) {
-            set_color(r, COL_TEXT_DIM);
-            draw_text(r, rx, ry, "IP looks good. If you have copied", 2); ry += 20;
-            draw_text(r, rx, ry, "chiaki-ng-Default.ini to the TV,", 2); ry += 20;
-            draw_text(r, rx, ry, "press  Import Config  to continue.", 2);
-        } else if (step == 2) {
-            set_color(r, COL_TEXT_DIM);
-            draw_text(r, rx, ry, "Keys imported. Enter the PS5 IP", 2); ry += 20;
-            draw_text(r, rx, ry, "address above, then press Connect.", 2);
-        }
-    }
-
-    /* ── Status message (if any) ────────────────────────────────────────── */
-    if (msg && msg[0]) {
-        int msg_y = CONTENT_Y + CONTENT_H - 56;
-        /* Pick colour based on content */
-        if (strstr(msg, "OK") || strstr(msg, "ok") || strstr(msg, "Import OK"))
-            set_color(r, COL_SUCCESS);
-        else if (strstr(msg, "failed") || strstr(msg, "MISSING") ||
-                 strstr(msg, "not found") || strstr(msg, "Missing"))
-            set_color(r, COL_ERROR);
-        else
-            set_color(r, COL_WARNING);
-
-        /* Truncate long messages to fit */
-        char trunc[72];
-        strncpy(trunc, msg, sizeof(trunc) - 1);
-        trunc[sizeof(trunc) - 1] = '\0';
-        draw_text(r, RIGHT_X + 52, msg_y, trunc, 2);
-    }
-
-    /* ── Status pills row ───────────────────────────────────────────────── */
-    int pill_y  = FOOTER_Y - 48;
-    int pill_x  = LEFT_X;
-
-    pill_x += draw_status_pill(r, pill_x, pill_y, "Keys: Ready", has_keys);
-    pill_x += draw_status_pill(r, pill_x, pill_y, ip && ip[0] ? ip : "IP: Not Set",
-                                can_import);
-    /* Note: can_connect also requires keys, so it's only true if both are set */
-    if (can_connect)
-        draw_status_pill(r, pill_x, pill_y, "Ready", true);
-
-    /* ── Footer hint bar ────────────────────────────────────────────────── */
-    set_color(r, COL_PANEL);
-    fill_rect(r, 0, FOOTER_Y, SCREEN_W, FOOTER_H);
-    set_color(r, COL_BORDER_DIM);
-    hline(r, 0, FOOTER_Y, SCREEN_W);
-
-    set_color(r, COL_TEXT_FAINT);
-    if (show_keypad) {
-        draw_text_centered(r, SCREEN_W / 2, FOOTER_Y + (FOOTER_H - 14) / 2,
-            "ARROWS: Move keypad   OK: Type digit   RED/BACK: Close keypad", 2);
-    } else {
-        draw_text_centered(r, SCREEN_W / 2, FOOTER_Y + (FOOTER_H - 14) / 2,
-            "ARROWS: Navigate   OK: Select / Edit IP   RED: Return / Exit", 2);
-    }
-
-    /* Debug key-status — very small, bottom-left corner */
-    set_color(r, COL_TEXT_FAINT);
-    draw_text(r, LEFT_X, FOOTER_Y + FOOTER_H - 12, status, 1);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Settings screen
- * ══════════════════════════════════════════════════════════════════════════ */
-
+#define WEBOS_KEY_RED 403
 typedef enum {
-    SET_RESOLUTION = 0,   /* VIDEO group */
+    SET_RESOLUTION = 0, /* VIDEO group */
     SET_FPS,
     SET_BITRATE,
     SET_CODEC,
-    SET_PS5,              /* SESSION group — must match render order below */
+    SET_PS5, /* SESSION group — must match render order below */
     SET_WAKE_ON_START,
     SET_SLEEP_ON_EXIT,
-    SET_HW_DECODER,       /* DEVELOPER group */
+    SET_HW_DECODER, /* DEVELOPER group */
     SET_LOG_LEVEL,
     SET_RETURN,
     SET_COUNT
 } SettingsFocus;
 
-typedef struct { int w, h; const char *label; } ResOption;
+typedef struct {
+    int w, h;
+    const char *label;
+} ResOption;
 
 static const ResOption RES_OPTIONS[] = {
-    {1280, 720,  "720p"},
+    {1280, 720, "720p"},
     {1920, 1080, "1080p"},
     {2560, 1440, "1440p"},
     {3840, 2160, "2160p"},
 };
-static const int FPS_OPTIONS[]    = {30, 60};
+static const int FPS_OPTIONS[] = {30, 60};
 static const int BITRATE_OPTIONS[] = {5000, 10000, 15000, 25000, 35000, 45000};
 static const char *CODEC_OPTIONS[] = {"h264", "h265", "h265_hdr"};
-static const char *CODEC_LABELS[]  = {"H.264 (AVC)", "H.265 (HEVC)", "H.265 HDR"};
-static const char *LOG_LEVEL_STRS[]   = {"off","error","warning","info","verbose","debug"};
-static const char *LOG_LEVEL_LABELS[] = {"Off","Error","Warning","Info","Verbose","Debug"};
+static const char *CODEC_LABELS[] = {"H.264 (AVC)", "H.265 (HEVC)", "H.265 HDR"};
+static const char *LOG_LEVEL_STRS[] = {"off", "error", "warning", "info", "verbose", "debug"};
+static const char *LOG_LEVEL_LABELS[] = {"Off", "Error", "Warning", "Info", "Verbose", "Debug"};
 
 static const char *ui_log_level_to_string(int mask)
 {
-    if (mask == 0) return "off";
-    if (mask & CHIAKI_LOG_DEBUG)   return "debug";
-    if (mask & CHIAKI_LOG_VERBOSE) return "verbose";
-    if (mask & CHIAKI_LOG_INFO)    return "info";
-    if (mask & CHIAKI_LOG_WARNING) return "warning";
+    if (mask == 0)
+        return "off";
+    if (mask & CHIAKI_LOG_DEBUG)
+        return "debug";
+    if (mask & CHIAKI_LOG_VERBOSE)
+        return "verbose";
+    if (mask & CHIAKI_LOG_INFO)
+        return "info";
+    if (mask & CHIAKI_LOG_WARNING)
+        return "warning";
     return "error";
 }
 
 static int ui_log_level_from_string(const char *s)
 {
-    if (!s || !s[0] || !strcmp(s,"off"))     return 0;
-    if (!strcmp(s,"error"))                  return CHIAKI_LOG_ERROR;
-    if (!strcmp(s,"warning"))                return CHIAKI_LOG_ERROR|CHIAKI_LOG_WARNING;
-    if (!strcmp(s,"info"))                   return CHIAKI_LOG_ERROR|CHIAKI_LOG_WARNING|CHIAKI_LOG_INFO;
-    if (!strcmp(s,"verbose"))                return CHIAKI_LOG_ALL & ~CHIAKI_LOG_DEBUG;
-    if (!strcmp(s,"debug"))                  return CHIAKI_LOG_ALL;
-    return CHIAKI_LOG_ERROR|CHIAKI_LOG_WARNING;
+    if (!s || !s[0] || !strcmp(s, "off"))
+        return 0;
+    if (!strcmp(s, "error"))
+        return CHIAKI_LOG_ERROR;
+    if (!strcmp(s, "warning"))
+        return CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING;
+    if (!strcmp(s, "info"))
+        return CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING | CHIAKI_LOG_INFO;
+    if (!strcmp(s, "verbose"))
+        return CHIAKI_LOG_ALL & ~CHIAKI_LOG_DEBUG;
+    if (!strcmp(s, "debug"))
+        return CHIAKI_LOG_ALL;
+    return CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING;
 }
 
 static int ui_find_resolution_idx(const AppConfig *cfg)
 {
     int w = cfg ? cfg->video_width : 1920, h = cfg ? cfg->video_height : 1080;
-    for (int i = 0; i < (int)(sizeof(RES_OPTIONS)/sizeof(RES_OPTIONS[0])); i++)
-        if (RES_OPTIONS[i].w == w && RES_OPTIONS[i].h == h) return i;
+    for (int i = 0; i < (int)(sizeof(RES_OPTIONS) / sizeof(RES_OPTIONS[0])); i++)
+        if (RES_OPTIONS[i].w == w && RES_OPTIONS[i].h == h)
+            return i;
     return 1;
 }
 static int ui_find_fps_idx(const AppConfig *cfg)
 {
     int fps = cfg ? cfg->video_fps : 60;
-    for (int i = 0; i < (int)(sizeof(FPS_OPTIONS)/sizeof(FPS_OPTIONS[0])); i++)
-        if (FPS_OPTIONS[i] == fps) return i;
+    for (int i = 0; i < (int)(sizeof(FPS_OPTIONS) / sizeof(FPS_OPTIONS[0])); i++)
+        if (FPS_OPTIONS[i] == fps)
+            return i;
     return 1;
 }
 static int ui_find_bitrate_idx(const AppConfig *cfg)
 {
     int br = cfg ? cfg->video_bitrate : 15000;
-    for (int i = 0; i < (int)(sizeof(BITRATE_OPTIONS)/sizeof(BITRATE_OPTIONS[0])); i++)
-        if (BITRATE_OPTIONS[i] == br) return i;
+    for (int i = 0; i < (int)(sizeof(BITRATE_OPTIONS) / sizeof(BITRATE_OPTIONS[0])); i++)
+        if (BITRATE_OPTIONS[i] == br)
+            return i;
     int best = 2, best_diff = 1000000;
-    for (int i = 0; i < (int)(sizeof(BITRATE_OPTIONS)/sizeof(BITRATE_OPTIONS[0])); i++) {
-        int d = BITRATE_OPTIONS[i] - br; if (d < 0) d = -d;
-        if (d < best_diff) { best_diff = d; best = i; }
+    for (int i = 0; i < (int)(sizeof(BITRATE_OPTIONS) / sizeof(BITRATE_OPTIONS[0])); i++) {
+        int d = BITRATE_OPTIONS[i] - br;
+        if (d < 0)
+            d = -d;
+        if (d < best_diff) {
+            best_diff = d;
+            best = i;
+        }
     }
     return best;
 }
 static int ui_find_codec_idx(const AppConfig *cfg)
 {
     const char *c = (cfg && cfg->video_codec) ? cfg->video_codec : "h265";
-    for (int i = 0; i < 3; i++) if (!strcmp(CODEC_OPTIONS[i], c)) return i;
+    for (int i = 0; i < 3; i++)
+        if (!strcmp(CODEC_OPTIONS[i], c))
+            return i;
     return 1;
 }
 static int ui_find_log_level_idx(const AppConfig *cfg)
 {
-    const char *s = ui_log_level_to_string(cfg ? cfg->log_level : (CHIAKI_LOG_ERROR|CHIAKI_LOG_WARNING));
-    for (int i = 0; i < 6; i++) if (!strcmp(LOG_LEVEL_STRS[i], s)) return i;
+    const char *s =
+        ui_log_level_to_string(cfg ? cfg->log_level : (CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING));
+    for (int i = 0; i < 6; i++)
+        if (!strcmp(LOG_LEVEL_STRS[i], s))
+            return i;
     return 2;
 }
 
-/* Draw a settings option row with label on left, value chip on right */
-static void ui_draw_option_row(SDL_Renderer *r, int x, int y, int w, int h,
-                               const char *label, const char *value, bool focused)
-{
-    int radius = 8;
-
-    if (focused) {
-        /* Focused row: accent fill */
-        set_color(r, COL_ACCENT_DARK);
-        fill_rounded_rect(r, x, y, w, h, radius);
-        /* Left focus indicator */
-        set_color(r, COL_ACCENT);
-        fill_rect(r, x, y + 2, 4, h - 4);
-    } else {
-        set_color(r, COL_CODE_BG);
-        fill_rounded_rect(r, x, y, w, h, radius);
-        set_color(r, COL_BORDER_DIM);
-        draw_rect_outline(r, x, y, w, h);
-    }
-
-    int scale = 2;
-    int ty = y + (h - 7 * scale) / 2;
-
-    set_color(r, focused ? COL_TEXT : COL_TEXT_DIM);
-    draw_text(r, x + 20, ty, label, scale);
-
-    if (value) {
-        int vw = text_width(value, scale);
-        /* Value chip */
-        if (focused) {
-            set_color(r, COL_ACCENT);
-            fill_rounded_rect(r, x + w - vw - 32, ty - 4, vw + 24, 7 * scale + 8, 6);
-            set_color(r, COL_TEXT);
-        } else {
-            set_color(r, COL_CARD);
-            fill_rounded_rect(r, x + w - vw - 32, ty - 4, vw + 24, 7 * scale + 8, 6);
-            set_color(r, COL_TEXT_DIM);
-        }
-        draw_text(r, x + w - vw - 20, ty, value, scale);
-    }
-}
-
-static void ui_render_settings_screen(SDL_Renderer *r,
-                                      const AppConfig *cfg,
-                                      int focus,
-                                      const char *msg,
-                                      int res_idx, int fps_idx,
-                                      int br_idx,  int codec_idx,
-                                      int log_idx)
-{
-    /* Background */
-    set_color(r, COL_BG);
-    fill_rect(r, 0, 0, SCREEN_W, SCREEN_H);
-    set_color(r, COL_BG_DEEPER);
-    fill_rect(r, 0, 0, SCREEN_W, 60);
-
-    /* Header */
-    set_color(r, COL_PANEL);
-    fill_rect(r, 0, HDR_Y, SCREEN_W, HDR_H);
-    set_color(r, COL_BORDER_DIM);
-    hline(r, 0, HDR_Y + HDR_H - 1, SCREEN_W);
-    set_color(r, COL_ACCENT);
-    fill_rect(r, 0, HDR_Y, 8, HDR_H);
-    set_color(r, COL_TEXT);
-    draw_text(r, 36, HDR_Y + 10, "CHIAKI", 4);
-    set_color(r, COL_TEXT_DIM);
-    draw_text(r, 36, HDR_Y + 50, "Settings", 2);
-
-    /* Content area (single card, centred) */
-    const int CX    = 200;
-    const int CY    = CONTENT_Y;
-    const int CW    = SCREEN_W - 400;
-    const int CH    = CONTENT_H;
-
-    set_color(r, COL_PANEL);
-    fill_rounded_rect(r, CX, CY, CW, CH, 14);
-    set_color(r, COL_ACCENT);
-    fill_rect(r, CX, CY, 6, CH);
-
-    /* Section header */
-    int rx = CX + 36, ry = CY + 22, rw = CW - 72;
-    set_color(r, COL_TEXT);
-    draw_text(r, rx, ry, "Streaming Options", 3);
-    set_color(r, COL_TEXT_FAINT);
-    draw_text(r, rx + CW - 72 - text_width("Saved to config.json", 2),
-              ry + 4, "Saved to config.json", 2);
-    ry += 38;
-    set_color(r, COL_BORDER_DIM);
-    hline(r, rx, ry, rw);
-    ry += 10;
-
-    const int ROW_H   = 44;
-    const int ROW_GAP = 6;
-    char vbuf[64];
-
-    /* Group: Video */
-    set_color(r, COL_TEXT_FAINT);
-    draw_text(r, rx, ry, "VIDEO", 2); ry += 20;
-
-    snprintf(vbuf, sizeof(vbuf), "%s  (%dx%d)",
-             RES_OPTIONS[res_idx].label, RES_OPTIONS[res_idx].w, RES_OPTIONS[res_idx].h);
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "Resolution", vbuf, focus == SET_RESOLUTION);
-    ry += ROW_H + ROW_GAP;
-
-    snprintf(vbuf, sizeof(vbuf), "%d fps", FPS_OPTIONS[fps_idx]);
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "Frame Rate", vbuf, focus == SET_FPS);
-    ry += ROW_H + ROW_GAP;
-
-    snprintf(vbuf, sizeof(vbuf), "%d kbps", BITRATE_OPTIONS[br_idx]);
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "Bitrate", vbuf, focus == SET_BITRATE);
-    ry += ROW_H + ROW_GAP;
-
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "Codec", CODEC_LABELS[codec_idx], focus == SET_CODEC);
-    ry += ROW_H + ROW_GAP + 4;
-
-    /* Group: Session */
-    set_color(r, COL_TEXT_FAINT);
-    draw_text(r, rx, ry, "SESSION", 2); ry += 20;
-
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "PS5 Mode",
-                       (cfg && cfg->ps5) ? "On" : "Off", focus == SET_PS5);
-    ry += ROW_H + ROW_GAP;
-
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "Wake on Start",
-                       (cfg && cfg->wakeup) ? "On" : "Off", focus == SET_WAKE_ON_START);
-    ry += ROW_H + ROW_GAP;
-
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "Sleep on Exit",
-                       (cfg && cfg->sleep_on_exit) ? "On" : "Off", focus == SET_SLEEP_ON_EXIT);
-    ry += ROW_H + ROW_GAP + 4;
-
-    /* Group: Developer */
-    set_color(r, COL_TEXT_FAINT);
-    draw_text(r, rx, ry, "DEVELOPER", 2); ry += 20;
-
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "HW Decoder (unused)",
-                       (cfg && cfg->hw_decode) ? "On" : "Off", focus == SET_HW_DECODER);
-    ry += ROW_H + ROW_GAP;
-
-    ui_draw_option_row(r, rx, ry, rw, ROW_H, "Log Level",
-                       LOG_LEVEL_LABELS[log_idx], focus == SET_LOG_LEVEL);
-    ry += ROW_H + ROW_GAP + 8;
-
-    /* Return button */
-    draw_button(r, rx, ry, rw, 50, "Return", focus == SET_RETURN, true);
-
-    /* Message (below card, above footer) */
-    if (msg && msg[0]) {
-        set_color(r, COL_TEXT_DIM);
-        draw_text_centered(r, SCREEN_W / 2, CY + CH + 10, msg, 2);
-    }
-
-    /* Footer */
-    set_color(r, COL_PANEL);
-    fill_rect(r, 0, FOOTER_Y, SCREEN_W, FOOTER_H);
-    set_color(r, COL_BORDER_DIM);
-    hline(r, 0, FOOTER_Y, SCREEN_W);
-    set_color(r, COL_TEXT_FAINT);
-    draw_text_centered(r, SCREEN_W / 2, FOOTER_Y + (FOOTER_H - 14) / 2,
-        "UP/DOWN: Navigate   LEFT/RIGHT: Change value   RED: Return", 2);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Loading screen
- * ══════════════════════════════════════════════════════════════════════════ */
-
-void ui_render_loading(SDL_Renderer *r, const char *base_text)
-{
-    ui_render_status(r, base_text, "Please wait");
-}
-
-void ui_render_status(SDL_Renderer *r, const char *base_text, const char *detail)
-{
-    int sw = SCREEN_W, sh = SCREEN_H;
-    (void)SDL_GetRendererOutputSize(r, &sw, &sh);
-
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
-    set_color(r, COL_BG);
-    fill_rect(r, 0, 0, sw, sh);
-
-    /* PS blue top accent bar */
-    set_color(r, COL_ACCENT);
-    fill_rect(r, 0, 0, sw, 6);
-
-    /* App branding in top-left */
-    set_color(r, COL_TEXT_FAINT);
-    draw_text(r, 40, 30, "CHIAKI", 3);
-
-    /* Centre content */
-    if (!base_text) base_text = "Loading";
-
-    /* Animated spinner (8-frame dot ring around centre text) */
-    int cx = sw / 2, cy = sh / 2;
-
-    /* Spinner dots: 8 positions around a circle radius 42 */
-    /* Approximate circle positions at radius 42 */
-    static const int DOT_DX[8] = {  0, 30, 42, 30,  0, -30, -42, -30 };
-    static const int DOT_DY[8] = {-42,-30,  0, 30, 42,  30,   0, -30 };
-    int spin_frame = (int)((SDL_GetTicks() / 80) % 8);
-
-    for (int i = 0; i < 8; i++) {
-        int age = (8 + spin_frame - i) % 8;  /* 0 = newest (brightest) */
-        int bright = 200 - age * 22;
-        if (bright < 40) bright = 40;
-        set_color(r, 0x00, (int)(bright * 0.6f), bright, 0xff);
-        int dsz = (age == 0) ? 10 : 6;
-        fill_rounded_rect(r,
-            cx + DOT_DX[i] - dsz / 2,
-            cy + DOT_DY[i] - dsz / 2,
-            dsz, dsz, 3);
-    }
-
-    /* Animated message with dots */
-    int dot_count = (int)((SDL_GetTicks() / 400) % 4);
-    char msg[256];
-    snprintf(msg, sizeof(msg), "%s%.*s", base_text, dot_count, "...");
-
-    int msg_scale = 4;
-    int mw = text_width(msg, msg_scale);
-    set_color(r, COL_TEXT);
-    draw_text(r, cx - mw / 2, cy + 70, msg, msg_scale);
-
-    /* Subtitle */
-    set_color(r, COL_TEXT_DIM);
-    draw_text_centered(r, cx, cy + 116, detail ? detail : "", 2);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Console login passcode prompt
- * ══════════════════════════════════════════════════════════════════════════ */
-
+#include "paint.h"
+#include "library.h"
 #define PIN_DIGITS 4
+static SDL_Keycode menu_key(SDL_Event e)
+{
+    if (e.type == SDL_KEYDOWN)
+        return e.key.keysym.sym;
+    if (e.type != SDL_CONTROLLERBUTTONDOWN)
+        return SDLK_UNKNOWN;
+    switch (e.cbutton.button) {
+    case SDL_CONTROLLER_BUTTON_DPAD_UP:
+        return SDLK_UP;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+        return SDLK_DOWN;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+        return SDLK_LEFT;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+        return SDLK_RIGHT;
+    case SDL_CONTROLLER_BUTTON_A:
+        return SDLK_RETURN;
+    case SDL_CONTROLLER_BUTTON_B:
+    case SDL_CONTROLLER_BUTTON_GUIDE:
+        return SDLK_ESCAPE;
+    default:
+        return SDLK_UNKNOWN;
+    }
+}
+static bool back(SDL_Keycode k)
+{
+    return k == WEBOS_KEY_BACK || k == WEBOS_KEY_RED || k == SDLK_ESCAPE;
+}
+static bool ok(SDL_Keycode k)
+{
+    return k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE;
+}
 
+static void ui_render_settings_screen(SDL_Renderer *r, const AppConfig *cfg, int focus, const char *msg,
+                                      int res, int fps, int br, int codec, int log)
+{
+    background(r);
+    label(r, 360, 62, 800, 52, WHITE, "Settings");
+    label(r, 1370, 77, 200, 28, LIME, msg);
+    const char *names[] = {"Resolution", "Frame rate",    "Bitrate",       "Video codec",
+                           "Console",    "Wake on start", "Sleep on exit", "Hardware decoding",
+                           "Log level",  "Return"};
+    char rate[32], bitrate[32];
+    snprintf(rate, sizeof(rate), "%d fps", FPS_OPTIONS[fps]);
+    snprintf(bitrate, sizeof(bitrate), "%d Mbps", BITRATE_OPTIONS[br] / 1000);
+    const char *values[] = {RES_OPTIONS[res].label,
+                            rate,
+                            bitrate,
+                            CODEC_LABELS[codec],
+                            cfg->ps5 ? "PS5" : "PS4",
+                            cfg->wakeup ? "On" : "Off",
+                            cfg->sleep_on_exit ? "On" : "Off",
+                            cfg->hw_decode ? "On" : "Off",
+                            LOG_LEVEL_LABELS[log],
+                            ""};
+    for (int i = 0; i < SET_COUNT; i++) {
+        int y = 162 + i * 80;
+        if (i == focus)
+            box(r, 355, y - 5, 1210, 74, 21, LIME, 255);
+        box(r, 360, y, 1200, 64, 16, i == focus ? INK : PANEL, 255);
+        label(r, 392, y + 12, 650, 30, i == focus ? LIME : WHITE, names[i]);
+        label(r, 1130, y + 12, -380, 30, WHITE, values[i]);
+        if (i == focus && i != SET_RETURN) {
+            label(r, 1100, y + 6, 50, 38, LIME, "‹");
+            label(r, 1500, y + 6, 50, 38, LIME, "›");
+        }
+    }
+    label(r, 360, 973, 1300, 28, MUTED,
+          "↑ ↓   Choose a setting        ← →   Change        Back   Return");
+}
+
+static void keypad(SDL_Renderer *r, bool pin, int focus)
+{
+    const char *keys[] = {"1", "2",
+                          "3", "4",
+                          "5", "6",
+                          "7", "8",
+                          "9", pin ? "Delete" : ".",
+                          "0", pin ? "Cancel" : "Delete"};
+    for (int i = 0; i < 12; i++)
+        button(r, 648 + i % 3 * 214, 366 + i / 3 * 118, 196, 98, keys[i], i == focus);
+    if (!pin)
+        button(r, 648, 838, 624, 80, "Done", focus == 12);
+}
 static void render_pin_prompt(SDL_Renderer *r, bool incorrect, int entered, int focus)
 {
-    int sw = SCREEN_W, sh = SCREEN_H;
-    (void)SDL_GetRendererOutputSize(r, &sw, &sh);
-    int cx = sw / 2;
-
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
-    set_color(r, COL_BG);
-    fill_rect(r, 0, 0, sw, sh);
-    set_color(r, COL_ACCENT);
-    fill_rect(r, 0, 0, sw, 6);
-
-    set_color(r, COL_TEXT);
-    draw_text_centered(r, cx, 150, "Enter your PS5 login passcode", 4);
-    if (incorrect) {
-        set_color(r, COL_ERROR);
-        draw_text_centered(r, cx, 210, "Incorrect passcode, try again", 2);
-    } else {
-        set_color(r, COL_TEXT_DIM);
-        draw_text_centered(r, cx, 210, "The console asks for it before it can stream", 2);
+    background(r);
+    label(r, 0, 100, -1920, 50, WHITE, "Enter your PS5 login passcode");
+    label(r, 0, 184, -1920, 30, incorrect ? 0xffb9a6 : MUTED,
+          incorrect ? "Incorrect passcode. Try again." : "Use the number keys or select a digit.");
+    for (int i = 0; i < 4; i++) {
+        box(r, 758 + i * 106, 257, 86, 70, 16, PANEL, 255);
+        if (i < entered)
+            box(r, 789 + i * 106, 280, 24, 24, 12, LIME, 255);
     }
-
-    /* Entered digits are shown as filled boxes only. */
-    const int BW = 72, BGAP = 20;
-    int bx = cx - (PIN_DIGITS * BW + (PIN_DIGITS - 1) * BGAP) / 2;
-    for (int i = 0; i < PIN_DIGITS; i++) {
-        set_color(r, COL_CARD);
-        fill_rounded_rect(r, bx + i * (BW + BGAP), 270, BW, BW, 10);
-        if (i < entered) {
-            set_color(r, COL_TEXT);
-            fill_rounded_rect(r, bx + i * (BW + BGAP) + 24, 270 + 24, 24, 24, 12);
+    keypad(r, true, focus);
+    label(r, 0, 907, -1920, 28, MUTED, "Back   Cancel");
+}
+void ui_render_status(SDL_Renderer *r, const char *title, const char *detail)
+{
+    background(r);
+    int n = SDL_GetTicks() / 180 % 3;
+    for (int i = 0; i < 3; i++)
+        box(r, 909 + i * 40, 394, 22, 22, 11, i == n ? LIME : TILE, 255);
+    label(r, 120, 464, -1680, 52, WHITE, title);
+    label(r, 120, 568, -1680, 32, MUTED, detail);
+}
+void ui_render_loading(SDL_Renderer *r, const char *title)
+{
+    ui_render_status(r, title, "Please wait");
+}
+void ui_render_stats_overlay(SDL_Renderer *r, const char *text)
+{
+    if (!text || !*text)
+        return;
+    char buf[4096];
+    SDL_strlcpy(buf, text, sizeof(buf));
+    int count = 1, longest = 0, length = 0;
+    for (char *p = buf; *p; p++) {
+        if (*p == '\n') {
+            count++;
+            length = 0;
+        } else {
+            length++;
+            longest = SDL_max(length, longest);
         }
     }
-
-    static const char *KEYS[12] = {
-        "1","2","3","4","5","6","7","8","9","DEL","0","Cancel"
-    };
-    const int KW = 160, KH = 72, KGAP = 14, COLS = 3;
-    int kx0 = cx - (COLS * KW + (COLS - 1) * KGAP) / 2;
-    for (int i = 0; i < 12; i++) {
-        int row = i / COLS, col = i % COLS;
-        draw_button(r, kx0 + col * (KW + KGAP), 400 + row * (KH + KGAP), KW, KH,
-                    KEYS[i], focus == i, true);
-    }
-
-    set_color(r, COL_TEXT_FAINT);
-    draw_text_centered(r, cx, 400 + 4 * (KH + KGAP) + 20,
-                       "Number keys or arrows + OK.  BACK cancels.", 2);
+    int w = SDL_clamp(longest * 16 + 56, 480, 1800);
+    box(r, 48, 48, w, 96 + count * 35, 22, INK, 231);
+    label(r, 76, 65, w - 56, 28, LIME, "Stream statistics");
+    char *save = NULL;
+    int y = 116;
+    for (char *v = strtok_r(buf, "\n", &save); v && y < 1020; v = strtok_r(NULL, "\n", &save), y += 35)
+        label(r, 76, y, w - 56, 26, WHITE, v);
 }
-
+void ui_render_hint(SDL_Renderer *r, const char *text, float opacity)
+{
+    if (opacity <= 0)
+        return;
+    box(r, 550, 904, 820, 80, 24, INK, 226 * opacity);
+    fade_label(r, 570, 925, -780, 28, LIME, text, opacity);
+}
 UIResult ui_run_pin_prompt(SDL_Renderer *renderer, bool incorrect, char pin[4],
                            bool (*should_abort)(void))
 {
     int entered = 0;
-    int focus = 0;               /* keypad index 0..11 */
+    int focus = 0; /* keypad index 0..11 */
     UIResult result = UI_RESULT_ERROR;
 
-    { SDL_Event _d; while (SDL_PollEvent(&_d)) {} }   /* drop keys pressed before the prompt */
+    {
+        SDL_Event _d;
+        while (SDL_PollEvent(&_d)) {
+        }
+    } /* drop keys pressed before the prompt */
 
     while (!should_abort()) {
         SDL_Event ev;
         int digit = -1;
         bool del = false, cancel = false;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) { cancel = true; break; }
-            if (ev.type != SDL_KEYDOWN) continue;
-            SDL_Keycode sym = ev.key.keysym.sym;
-            if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK) { cancel = true; break; }
-            if (sym >= SDLK_0 && sym <= SDLK_9)            digit = (int)(sym - SDLK_0);
-            else if (sym >= SDLK_KP_1 && sym <= SDLK_KP_9) digit = (int)(sym - SDLK_KP_1) + 1;
-            else if (sym == SDLK_KP_0)                     digit = 0;
-            else if (sym == SDLK_BACKSPACE)                del = true;
-            else if (sym == SDLK_UP    && focus >= 3)      focus -= 3;
-            else if (sym == SDLK_DOWN  && focus < 9)       focus += 3;
-            else if (sym == SDLK_LEFT  && focus % 3 > 0)   focus--;
-            else if (sym == SDLK_RIGHT && focus % 3 < 2)   focus++;
-            else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) {
-                if (focus < 9)        digit = focus + 1;
-                else if (focus == 9)  del = true;
-                else if (focus == 10) digit = 0;
-                else                  cancel = true;
+            if (ev.type == SDL_QUIT) {
+                cancel = true;
+                break;
             }
-            if (digit >= 0 || del) break;
+
+            SDL_Keycode sym = menu_key(ev);
+            if (ev.type == SDL_KEYDOWN && ev.key.repeat && sym != SDLK_LEFT && sym != SDLK_RIGHT &&
+                sym != SDLK_UP && sym != SDLK_DOWN)
+                continue;
+            if (back(sym)) {
+                cancel = true;
+                break;
+            }
+            if (sym >= SDLK_0 && sym <= SDLK_9)
+                digit = (int)(sym - SDLK_0);
+            else if (sym >= SDLK_KP_1 && sym <= SDLK_KP_9)
+                digit = (int)(sym - SDLK_KP_1) + 1;
+            else if (sym == SDLK_KP_0)
+                digit = 0;
+            else if (sym == SDLK_BACKSPACE)
+                del = true;
+            else if (sym == SDLK_UP && focus >= 3)
+                focus -= 3;
+            else if (sym == SDLK_DOWN && focus < 9)
+                focus += 3;
+            else if (sym == SDLK_LEFT && focus % 3 > 0)
+                focus--;
+            else if (sym == SDLK_RIGHT && focus % 3 < 2)
+                focus++;
+            else if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER) {
+                if (focus < 9)
+                    digit = focus + 1;
+                else if (focus == 9)
+                    del = true;
+                else if (focus == 10)
+                    digit = 0;
+                else
+                    cancel = true;
+            }
+            if (digit >= 0 || del)
+                break;
         }
-        if (cancel) { result = UI_RESULT_QUIT; break; }
+        if (cancel) {
+            result = UI_RESULT_QUIT;
+            break;
+        }
         if (del && entered > 0)
             entered--;
         if (digit >= 0 && entered < PIN_DIGITS)
             pin[entered++] = (char)('0' + digit);
-        if (entered == PIN_DIGITS) { result = UI_RESULT_CONNECT; break; }
+        if (entered == PIN_DIGITS) {
+            result = UI_RESULT_CONNECT;
+            break;
+        }
 
         render_pin_prompt(renderer, incorrect, entered, focus);
         SDL_RenderPresent(renderer);
@@ -1219,211 +356,142 @@ UIResult ui_run_pin_prompt(SDL_Renderer *renderer, bool incorrect, char pin[4],
         memset(pin, 0, PIN_DIGITS);
     return result;
 }
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Stats overlay
- * ══════════════════════════════════════════════════════════════════════════ */
-
-void ui_render_stats_overlay(SDL_Renderer *r, const char *text)
-{
-    if (!r || !text || !text[0]) return;
-
-    int sw = SCREEN_W, sh = SCREEN_H;
-    (void)SDL_GetRendererOutputSize(r, &sw, &sh);
-
-    const int scale  = 2;
-    const int pad    = 20;
-    const int line_h = 9 * scale;
-
-    /* Measure */
-    int lines = 1, maxw = 0, curw = 0;
-    for (const char *p = text; *p; p++) {
-        if (*p == '\n') { if (curw > maxw) maxw = curw; curw = 0; lines++; continue; }
-        curw += 6 * scale;
-    }
-    if (curw > maxw) maxw = curw;
-
-    int box_w = maxw + pad * 2 + 8;  /* +8 for left accent bar */
-    int box_h = lines * line_h + pad * 2;
-    if (box_w > sw - 40) box_w = sw - 40;
-    if (box_h > sh - 40) box_h = sh - 40;
-
-    int x = 24, y = 24;
-
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-
-    /* Shadow */
-    set_color(r, 0x00, 0x00, 0x00, 100);
-    fill_rounded_rect(r, x + 4, y + 4, box_w, box_h, 12);
-
-    /* Background */
-    set_color(r, 0x06, 0x0e, 0x24, 210);
-    fill_rounded_rect(r, x, y, box_w, box_h, 12);
-
-    /* Border */
-    set_color(r, COL_BORDER);
-    draw_rect_outline(r, x, y, box_w, box_h);
-
-    /* Left accent bar */
-    set_color(r, COL_ACCENT);
-    fill_rect(r, x, y + 3, 4, box_h - 6);
-
-    /* Text */
-    set_color(r, COL_TEXT);
-    draw_text(r, x + pad + 8, y + pad, text, scale);
-
-    /* Top label */
-    set_color(r, COL_ACCENT_MID);
-    hline(r, x + 4, y + pad + lines * line_h + 6, box_w - 8);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Startup hint overlay
- * ══════════════════════════════════════════════════════════════════════════ */
-
-void ui_render_hint(SDL_Renderer *r, const char *text, float opacity)
-{
-    if (!r || !text || !text[0] || opacity <= 0.0f) return;
-
-    int sw = SCREEN_W, sh = SCREEN_H;
-    (void)SDL_GetRendererOutputSize(r, &sw, &sh);
-    (void)sh;
-
-    const int scale = 2;
-    const int pad   = 14;
-    int tw = text_width(text, scale);
-
-    int box_w = tw + pad * 2 + 8;
-    int box_h = 7 * scale + pad * 2;
-    int x = 24, y = 24;
-
-    if (opacity > 1.0f) opacity = 1.0f;
-    uint8_t alpha_bg   = (uint8_t)(180.0f * opacity);
-    uint8_t alpha_text = (uint8_t)(255.0f * opacity);
-    uint8_t alpha_acc  = (uint8_t)(220.0f * opacity);
-
-    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-
-    set_color(r, 0x06, 0x0e, 0x24, alpha_bg);
-    fill_rounded_rect(r, x, y, box_w, box_h, box_h / 2);
-
-    set_color(r, 0x00, 0x72, 0xff, alpha_acc);
-    fill_rect(r, x, y + 3, 4, box_h - 6);
-
-    set_color(r, 0xec, 0xf2, 0xff, alpha_text);
-    draw_text(r, x + pad + 8, y + pad, text, scale);
-}
-
-/* ══════════════════════════════════════════════════════════════════════════
- * Shared helpers (config / validation)
- * ══════════════════════════════════════════════════════════════════════════ */
-
 static bool ui_has_keys(const AppConfig *cfg)
 {
-    return cfg
-        && cfg->psn_account_id_b64 && cfg->psn_account_id_b64[0]
-        && cfg->registered_key_b64 && cfg->registered_key_b64[0]
-        && cfg->rp_key_b64 && cfg->rp_key_b64[0]
-        && strlen(cfg->registered_key_b64) >= 8;
+    return cfg && cfg->psn_account_id_b64 && cfg->psn_account_id_b64[0] && cfg->registered_key_b64 &&
+           cfg->registered_key_b64[0] && cfg->rp_key_b64 && cfg->rp_key_b64[0] &&
+           strlen(cfg->registered_key_b64) >= 8;
 }
 
 static bool ui_valid_ipv4(const char *s)
 {
-    if (!s || !s[0]) return false;
+    if (!s || !s[0])
+        return false;
     struct in_addr a;
     return inet_pton(AF_INET, s, &a) == 1;
 }
 
-static bool ui_write_host(const char *config_path, const char *host)
+static bool save_console(const char *config_path, const char *host, AppConfig *cfg)
 {
-    if (!config_path || !host || !host[0]) return false;
+    if (!config_path || !host || !host[0])
+        return false;
     struct json_object *root = json_object_from_file(config_path);
-    if (!root) root = json_object_new_object();
-    json_object_object_del(root, "host");
+    if (!root)
+        return false;
+    if (cfg) {
+        json_object_object_add(root, "last_profile", json_object_new_int(cfg->profile));
+        json_object_object_add(root, "last_account", json_object_new_string(cfg->psn_account_id_b64));
+    }
     json_object_object_add(root, "host", json_object_new_string(host));
-    int rc = json_object_to_file_ext(config_path, root, JSON_C_TO_STRING_PRETTY);
+    int rc = config_save(config_path, root);
     json_object_put(root);
     return rc == 0;
 }
 
 static bool ui_write_settings_json(const char *config_path, const AppConfig *cfg)
 {
-    if (!config_path || !cfg) return false;
+    if (!config_path || !cfg)
+        return false;
     struct json_object *root = json_object_from_file(config_path);
-    if (!root) root = json_object_new_object();
+    if (!root)
+        return false;
 
-#define SET_INT(k, v)  json_object_object_del(root, k); \
-                       json_object_object_add(root, k, json_object_new_int(v))
-#define SET_BOOL(k, v) json_object_object_del(root, k); \
-                       json_object_object_add(root, k, json_object_new_boolean(v))
-#define SET_STR(k, v)  json_object_object_del(root, k); \
-                       json_object_object_add(root, k, json_object_new_string(v))
+#define SET_INT(k, v)                                                                                  \
+    json_object_object_del(root, k);                                                                   \
+    json_object_object_add(root, k, json_object_new_int(v))
+#define SET_BOOL(k, v)                                                                                 \
+    json_object_object_del(root, k);                                                                   \
+    json_object_object_add(root, k, json_object_new_boolean(v))
+#define SET_STR(k, v)                                                                                  \
+    json_object_object_del(root, k);                                                                   \
+    json_object_object_add(root, k, json_object_new_string(v))
 
-    SET_INT ("video_width",   cfg->video_width);
-    SET_INT ("video_height",  cfg->video_height);
-    SET_INT ("video_fps",     cfg->video_fps);
-    SET_INT ("video_bitrate", cfg->video_bitrate);
-    SET_BOOL("ps5",           cfg->ps5);
-    SET_BOOL("hw_decode",     cfg->hw_decode);
-    SET_BOOL("wakeup",        cfg->wakeup);
+    SET_INT("video_width", cfg->video_width);
+    SET_INT("video_height", cfg->video_height);
+    SET_INT("video_fps", cfg->video_fps);
+    SET_INT("video_bitrate", cfg->video_bitrate);
+    SET_BOOL("ps5", cfg->ps5);
+    SET_BOOL("hw_decode", cfg->hw_decode);
+    SET_BOOL("wakeup", cfg->wakeup);
     SET_BOOL("sleep_on_exit", cfg->sleep_on_exit);
-    SET_STR ("video_codec",   (cfg->video_codec && cfg->video_codec[0]) ? cfg->video_codec : "h265");
-    SET_STR ("log_level",     ui_log_level_to_string(cfg->log_level));
+    SET_STR("video_codec", (cfg->video_codec && cfg->video_codec[0]) ? cfg->video_codec : "h265");
+    SET_STR("log_level", ui_log_level_to_string(cfg->log_level));
 
 #undef SET_INT
 #undef SET_BOOL
 #undef SET_STR
 
-    int rc = json_object_to_file_ext(config_path, root, JSON_C_TO_STRING_PRETTY);
+    int rc = config_save(config_path, root);
     json_object_put(root);
     return rc == 0;
 }
 
 static void ui_reload_cfg(AppConfig *cfg, const char *config_path)
 {
-    if (!cfg) return;
+    if (!cfg)
+        return;
     int profile = cfg->profile;
+    AppConfig fresh;
+    if (config_load(&fresh, config_path))
+        return;
     config_free(cfg);
-    (void)config_load(cfg, config_path);
+    *cfg = fresh;
     config_use_profile(cfg, profile);
 }
 
 static void ui_build_ini_path(const char *config_path, char *out, size_t outlen)
 {
-    if (!out || outlen == 0) return;
+    if (!out || outlen == 0)
+        return;
     out[0] = '\0';
-    if (!config_path) { snprintf(out, outlen, "chiaki-ng-Default.ini"); return; }
+    if (!config_path) {
+        snprintf(out, outlen, "chiaki-ng-Default.ini");
+        return;
+    }
     const char *slash = strrchr(config_path, '/');
-    if (!slash) { snprintf(out, outlen, "chiaki-ng-Default.ini"); return; }
+    if (!slash) {
+        snprintf(out, outlen, "chiaki-ng-Default.ini");
+        return;
+    }
     size_t dirlen = (size_t)(slash - config_path);
-    if (dirlen + 1 >= outlen) dirlen = outlen - 2;
-    memcpy(out, config_path, dirlen); out[dirlen] = '\0';
+    if (dirlen + 1 >= outlen)
+        dirlen = outlen - 2;
+    memcpy(out, config_path, dirlen);
+    out[dirlen] = '\0';
     snprintf(out + dirlen, outlen - dirlen, "/chiaki-ng-Default.ini");
 }
 
 static void ui_set_codec(AppConfig *cfg, const char *codec)
 {
-    if (!cfg) return;
-    if (!codec) codec = "h265";
-    if (cfg->video_codec && !strcmp(cfg->video_codec, codec)) return;
+    if (!cfg)
+        return;
+    if (!codec)
+        codec = "h265";
+    if (cfg->video_codec && !strcmp(cfg->video_codec, codec))
+        return;
     free(cfg->video_codec);
     cfg->video_codec = strdup(codec);
 }
 
-static void ui_apply_settings_indices(AppConfig *cfg,
-                                      int res_idx, int fps_idx,
-                                      int br_idx,  int codec_idx, int log_idx)
+static void ui_apply_settings_indices(AppConfig *cfg, int res_idx, int fps_idx, int br_idx,
+                                      int codec_idx, int log_idx)
 {
-    if (!cfg) return;
-    if (res_idx   < 0 || res_idx   >= (int)(sizeof(RES_OPTIONS)/sizeof(RES_OPTIONS[0]))) res_idx   = 1;
-    if (fps_idx   < 0 || fps_idx   >= (int)(sizeof(FPS_OPTIONS)/sizeof(FPS_OPTIONS[0]))) fps_idx   = 1;
-    if (br_idx    < 0 || br_idx    >= (int)(sizeof(BITRATE_OPTIONS)/sizeof(BITRATE_OPTIONS[0]))) br_idx = 2;
-    if (codec_idx < 0 || codec_idx >= 3) codec_idx = 1;
-    if (log_idx   < 0 || log_idx   >= 6) log_idx   = 2;
+    if (!cfg)
+        return;
+    if (res_idx < 0 || res_idx >= (int)(sizeof(RES_OPTIONS) / sizeof(RES_OPTIONS[0])))
+        res_idx = 1;
+    if (fps_idx < 0 || fps_idx >= (int)(sizeof(FPS_OPTIONS) / sizeof(FPS_OPTIONS[0])))
+        fps_idx = 1;
+    if (br_idx < 0 || br_idx >= (int)(sizeof(BITRATE_OPTIONS) / sizeof(BITRATE_OPTIONS[0])))
+        br_idx = 2;
+    if (codec_idx < 0 || codec_idx >= 3)
+        codec_idx = 1;
+    if (log_idx < 0 || log_idx >= 6)
+        log_idx = 2;
 
-    cfg->video_width   = RES_OPTIONS[res_idx].w;
-    cfg->video_height  = RES_OPTIONS[res_idx].h;
-    cfg->video_fps     = FPS_OPTIONS[fps_idx];
+    cfg->video_width = RES_OPTIONS[res_idx].w;
+    cfg->video_height = RES_OPTIONS[res_idx].h;
+    cfg->video_fps = FPS_OPTIONS[fps_idx];
     cfg->video_bitrate = BITRATE_OPTIONS[br_idx];
     ui_set_codec(cfg, CODEC_OPTIONS[codec_idx]);
     cfg->log_level = ui_log_level_from_string(LOG_LEVEL_STRS[log_idx]);
@@ -1433,17 +501,17 @@ static void ui_apply_settings_indices(AppConfig *cfg,
  * Settings event loop
  * ══════════════════════════════════════════════════════════════════════════ */
 
-static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
-                             const char *config_path)
+static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg, const char *config_path)
 {
-    if (!renderer || !cfg) return;
+    if (!renderer || !cfg)
+        return;
 
-    int res_idx   = ui_find_resolution_idx(cfg);
-    int fps_idx   = ui_find_fps_idx(cfg);
-    int br_idx    = ui_find_bitrate_idx(cfg);
+    int res_idx = ui_find_resolution_idx(cfg);
+    int fps_idx = ui_find_fps_idx(cfg);
+    int br_idx = ui_find_bitrate_idx(cfg);
     int codec_idx = ui_find_codec_idx(cfg);
-    int log_idx   = ui_find_log_level_idx(cfg);
-    int focus     = SET_RESOLUTION;
+    int log_idx = ui_find_log_level_idx(cfg);
+    int focus = SET_RESOLUTION;
     char msg[256] = {0};
 
     bool wants_exit = false;
@@ -1451,29 +519,63 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
     while (1) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) { wants_exit = true; continue; }
+            if (ev.type == SDL_QUIT) {
+                wants_exit = true;
+                continue;
+            }
             if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode sym = ev.key.keysym.sym;
-                if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK || sym == WEBOS_KEY_RED) { wants_exit = true; continue; }
+                if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK || sym == WEBOS_KEY_RED) {
+                    wants_exit = true;
+                    continue;
+                }
 
-                if      (sym == SDLK_UP   && focus > 0)          focus--;
-                else if (sym == SDLK_DOWN && focus < SET_RETURN) focus++;
+                if (sym == SDLK_UP && focus > 0)
+                    focus--;
+                else if (sym == SDLK_DOWN && focus < SET_RETURN)
+                    focus++;
                 else {
-                    bool fwd = (sym == SDLK_RIGHT || sym == SDLK_RETURN ||
-                                sym == SDLK_KP_ENTER || sym == SDLK_SPACE);
+                    bool fwd = (sym == SDLK_RIGHT || sym == SDLK_RETURN || sym == SDLK_KP_ENTER ||
+                                sym == SDLK_SPACE);
+                    if (!fwd && sym != SDLK_LEFT)
+                        continue;
                     bool changed = false;
                     int n;
 
-                    if      (focus == SET_RESOLUTION)  { n = (int)(sizeof(RES_OPTIONS)/sizeof(RES_OPTIONS[0])); res_idx   = (res_idx   + (fwd?1:-1) + n) % n; changed = true; }
-                    else if (focus == SET_FPS)          { n = (int)(sizeof(FPS_OPTIONS)/sizeof(FPS_OPTIONS[0])); fps_idx   = (fps_idx   + (fwd?1:-1) + n) % n; changed = true; }
-                    else if (focus == SET_BITRATE)      { n = (int)(sizeof(BITRATE_OPTIONS)/sizeof(BITRATE_OPTIONS[0])); br_idx = (br_idx + (fwd?1:-1) + n) % n; changed = true; }
-                    else if (focus == SET_CODEC)        { codec_idx = (codec_idx + (fwd?1:-1) + 3) % 3; changed = true; }
-                    else if (focus == SET_LOG_LEVEL)    { log_idx   = (log_idx   + (fwd?1:-1) + 6) % 6; changed = true; }
-                    else if (focus == SET_PS5)          { cfg->ps5         = !cfg->ps5;         changed = true; }
-                    else if (focus == SET_HW_DECODER)   { cfg->hw_decode   = !cfg->hw_decode;   changed = true; }
-                    else if (focus == SET_WAKE_ON_START){ cfg->wakeup      = !cfg->wakeup;      changed = true; }
-                    else if (focus == SET_SLEEP_ON_EXIT){ cfg->sleep_on_exit = !cfg->sleep_on_exit; changed = true; }
-                    else if (focus == SET_RETURN)       { wants_exit = true; continue; }
+                    if (focus == SET_RESOLUTION) {
+                        n = (int)(sizeof(RES_OPTIONS) / sizeof(RES_OPTIONS[0]));
+                        res_idx = (res_idx + (fwd ? 1 : -1) + n) % n;
+                        changed = true;
+                    } else if (focus == SET_FPS) {
+                        n = (int)(sizeof(FPS_OPTIONS) / sizeof(FPS_OPTIONS[0]));
+                        fps_idx = (fps_idx + (fwd ? 1 : -1) + n) % n;
+                        changed = true;
+                    } else if (focus == SET_BITRATE) {
+                        n = (int)(sizeof(BITRATE_OPTIONS) / sizeof(BITRATE_OPTIONS[0]));
+                        br_idx = (br_idx + (fwd ? 1 : -1) + n) % n;
+                        changed = true;
+                    } else if (focus == SET_CODEC) {
+                        codec_idx = (codec_idx + (fwd ? 1 : -1) + 3) % 3;
+                        changed = true;
+                    } else if (focus == SET_LOG_LEVEL) {
+                        log_idx = (log_idx + (fwd ? 1 : -1) + 6) % 6;
+                        changed = true;
+                    } else if (focus == SET_PS5) {
+                        cfg->ps5 = !cfg->ps5;
+                        changed = true;
+                    } else if (focus == SET_HW_DECODER) {
+                        cfg->hw_decode = !cfg->hw_decode;
+                        changed = true;
+                    } else if (focus == SET_WAKE_ON_START) {
+                        cfg->wakeup = !cfg->wakeup;
+                        changed = true;
+                    } else if (focus == SET_SLEEP_ON_EXIT) {
+                        cfg->sleep_on_exit = !cfg->sleep_on_exit;
+                        changed = true;
+                    } else if (focus == SET_RETURN) {
+                        wants_exit = true;
+                        continue;
+                    }
 
                     if (changed) {
                         ui_apply_settings_indices(cfg, res_idx, fps_idx, br_idx, codec_idx, log_idx);
@@ -1485,18 +587,28 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
                 }
             } else if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
                 if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_B ||
-                    ev.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) { wants_exit = true; continue; }
+                    ev.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) {
+                    wants_exit = true;
+                    continue;
+                }
 
                 SDL_Keycode fake_sym = 0;
-                if      (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP)    fake_sym = SDLK_UP;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)  fake_sym = SDLK_DOWN;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT)  fake_sym = SDLK_LEFT;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) fake_sym = SDLK_RIGHT;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A)          fake_sym = SDLK_RETURN;
+                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP)
+                    fake_sym = SDLK_UP;
+                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)
+                    fake_sym = SDLK_DOWN;
+                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT)
+                    fake_sym = SDLK_LEFT;
+                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT)
+                    fake_sym = SDLK_RIGHT;
+                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A)
+                    fake_sym = SDLK_RETURN;
 
                 if (fake_sym) {
-                    SDL_Event fake; memset(&fake, 0, sizeof(fake));
-                    fake.type = SDL_KEYDOWN; fake.key.keysym.sym = fake_sym;
+                    SDL_Event fake;
+                    memset(&fake, 0, sizeof(fake));
+                    fake.type = SDL_KEYDOWN;
+                    fake.key.keysym.sym = fake_sym;
                     SDL_PushEvent(&fake);
                 }
             }
@@ -1508,306 +620,436 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg,
         if (wants_exit) {
             SDL_Delay(150);
             SDL_PumpEvents();
-            { SDL_Event _d; while (SDL_PollEvent(&_d)) {} }
+            {
+                SDL_Event _d;
+                while (SDL_PollEvent(&_d)) {
+                }
+            }
             return;
         }
 
-        ui_render_settings_screen(renderer, cfg, focus, msg,
-                                   res_idx, fps_idx, br_idx, codec_idx, log_idx);
+        ui_render_settings_screen(renderer, cfg, focus, msg, res_idx, fps_idx, br_idx, codec_idx,
+                                  log_idx);
         SDL_RenderPresent(renderer);
         SDL_Delay(16);
     }
 }
 
-/* ══════════════════════════════════════════════════════════════════════════
- * Main registration / launcher UI
- * ══════════════════════════════════════════════════════════════════════════ */
+enum { PLAY, SETTINGS, SETUP, ACCOUNT, PROFILE, GAMES, ADDRESS, IMPORT, EDIT, LOGIN, START };
+typedef struct {
+    int focus, person, game, key;
+    char address[64], notice[256];
+} Home;
 
-UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
-                             const char *config_path, ChiakiLog *log, const char *notice)
+static const char *person(const AppConfig *cfg, int i, char fallback[48])
+{
+    if (i >= cfg->profile_count)
+        return "Local player";
+    const char *name = cfg->profiles[i].name;
+    snprintf(fallback, 48, "Player %d", i + 1);
+    return name && name[0] ? name : fallback;
+}
+
+static void home_screen(SDL_Renderer *r, const AppConfig *cfg, const Home *h, const Library *l)
+{
+    background(r);
+    int f = h->focus;
+    char name[48];
+    if (f == EDIT) {
+        label(r, 0, 103, -1920, 50, WHITE, "Console address");
+        label(r, 0, 227, -1920, 44, LIME, h->address[0] ? h->address : "Enter the local IP address");
+        keypad(r, false, h->key);
+        return;
+    }
+    if (f == ADDRESS || f == IMPORT) {
+        label(r, 300, 140, 1300, 52, WHITE, "Set up your console");
+        label(r, 300, 262, 1300, 32, MUTED, "1    Enter the console’s local IP address.");
+        button(r, 300, 332, 1320, 92, h->address[0] ? h->address : "Enter address", f == ADDRESS);
+        label(r, 300, 492, 1400, 32, MUTED,
+              "2    Copy chiaki-ng-Default.ini to the app folder on the TV.");
+        button(r, 300, 568, 1320, 92, "Import registration", f == IMPORT);
+        label(r, 300, 744, 1320, 28, LIME, h->notice);
+        label(r, 300, 897, 1320, 28, MUTED, "Back   Return to consoles");
+        return;
+    }
+    if (f == LOGIN || f == START) {
+        label(r, 152, 288, 980, 52, WHITE, f == LOGIN ? "Sign in with your phone" : "Start game");
+        label(r, 152, 383, 920, 34, LIME,
+              f == LOGIN ? person(cfg, cfg->profile, name) : l->games[h->game].title);
+        label(r, 152, 475, 940, 30, WHITE, l->message);
+        if (f == LOGIN && l->working)
+            label(r, 152, 552, 940, 28, MUTED, "Use the same account as this console profile.");
+        if (f == LOGIN && l->qr)
+            SDL_RenderCopy(r, l->qr, NULL, &(SDL_Rect){1160, 244, 592, 592});
+        button(r, 152, 683, 330, 80, l->working ? "Cancel" : "Return", true);
+        return;
+    }
+    label(r, 104, 50, 540, 52, WHITE, "Consoles");
+    int pitch = cfg->profile_count <= 2 ? 456 : cfg->profile_count == 3 ? 396 : 300;
+    int first = SDL_max(0, (f == PROFILE ? h->person : cfg->profile) - 3);
+    for (int i = first; i < cfg->profile_count && i < first + 4; i++) {
+        int x = 1832 - pitch * SDL_min(4, cfg->profile_count) + pitch * (i - first);
+        bool selected = i == cfg->profile, focus = f == PROFILE && i == h->person;
+        if (focus)
+            box(r, x - 5, 43, pitch - 8, 90, 30, LIME, 255);
+        box(r, x, 48, pitch - 18, 80, 25, focus ? INK : PANEL, 255);
+        int tint = selected ? LIME : 0x7cb7ed;
+        box(r, x + 12, 58, 60, 60, 30, tint, 255);
+        if (i < AVATAR_LIMIT && l->portraits[i])
+            fit_texture(r, l->portraits[i], x + 14, 60, 56, 56);
+        else {
+            box(r, x + 32, 69, 20, 20, 10, INK, 255);
+            box(r, x + 23, 92, 38, 16, 8, INK, 255);
+        }
+        label(r, x + 84, 69, pitch - 116, 28, selected ? LIME : WHITE, person(cfg, i, name));
+        if (selected)
+            box(r, x + 90, 115, 44, 4, 2, LIME, 255);
+    }
+    box(r, 104, 174, 1712, 378, 32, PANEL, 255);
+    if (l->banner && l->count) {
+        SDL_RenderCopy(r, l->banner, NULL, &(SDL_Rect){104, 174, 1712, 378});
+        if (!l->with_logo) {
+            box(r, 1348, 304, 432, 82, 20, INK, 190);
+            label(r, 1362, 325, -404, 32, WHITE, l->games[0].title);
+        }
+        box(r, 1445, 442, 300, 61, 30, INK, 186);
+        label(r, 1445, 455, -300, 26, WHITE, "Continue");
+    } else if (l->count) {
+        fit_texture(r, l->games[0].cover, 1456, 210, 302, 302);
+        label(r, 1024, 300, 406, 26, LIME, "Continue");
+        label(r, 1024, 348, 414, 32, WHITE, l->games[0].title);
+    }
+    draw_console(r, cfg->ps5);
+    label(r, 342, 228, 610, 26, WHITE,
+          cfg->ps5 ? "P L A Y S T A T I O N   5" : "P L A Y S T A T I O N   4");
+    label(r, 340, 272, 643, 52, WHITE, l->console[0] ? l->console : (cfg->ps5 ? "PS5" : "PS4"));
+    label(r, 342, 353, 620, 30, WHITE, person(cfg, cfg->profile, name));
+    box(r, 1496, 195, 283, 58, 29, INK, 202);
+    box(r, 1520, 216, 16, 16, 8, !strcmp(l->state, "Ready") ? LIME : 0xf0b675, 255);
+    label(r, 1544, 207, -219, 26, WHITE, l->state[0] ? l->state : "Setup needed");
+    button(r, 342, 433, 190, 74, "▶   Play", f == PLAY);
+    button(r, 556, 433, 191, 74, "Settings", f == SETTINGS);
+    button(r, 771, 433, 171, 74, "Setup", f == SETUP);
+    if (l->count) {
+        label(r, 104, 570, 1100, 34, WHITE, "Recently played");
+        button(r, 1420, 568, 396, 56, l->persistent ? "Refresh games" : "Stay signed in", f == ACCOUNT);
+        int start = SDL_max(h->game - 4, 0);
+        for (int i = start; i < l->count && i < start + 5; i++) {
+            int x = 104 + 356 * (i - start);
+            bool focus = f == GAMES && i == h->game;
+            if (focus)
+                box(r, x - 7, 635, 302, 302, 25, LIME, 255);
+            box(r, x, 642, 288, 288, 18, INK, 255);
+            if (l->games[i].cover)
+                fit_texture(r, l->games[i].cover, x, 642, 288, 288);
+            else
+                label(r, x + 8, 766, -272, 28, MUTED, l->games[i].title);
+            label(r, x, 944, 294, 25, focus ? LIME : WHITE, l->games[i].title);
+        }
+    } else {
+        label(r, 104, 632, 1550, 38, WHITE,
+              l->signed_in ? "Recently played" : "Play on your home network");
+        label(r, 104, 704, 1712, 30, MUTED,
+              l->signed_in ? "Your games will appear here."
+                           : "No sign-in is needed to play with a registered profile.");
+        button(r, 104, 800, 786, 82,
+               l->signed_in     ? (l->persistent ? "Refresh games" : "Stay signed in")
+               : l->unavailable ? "About artwork and recent games"
+                                : "Sign in for artwork and recent games",
+               f == ACCOUNT);
+    }
+    const char *note = h->notice[0] ? h->notice : l->message;
+    label(r, 104, 986, 1712, 28, *note ? LIME : MUTED,
+          *note ? note
+                : "↑ ↓   Move between rows        ← →   Choose        OK   Select        Back   Exit");
+}
+
+static void move_focus(Home *h, const AppConfig *cfg, const Library *l, int dx, int dy)
+{
+    int f = h->focus;
+    if (f == EDIT) {
+        int k = h->key;
+        if (dy && k == 12) {
+            if (dy < 0)
+                k = 10;
+        } else if (dy && k + dy * 3 >= 0)
+            k = SDL_min(k + dy * 3, 12);
+        else if (k < 12 && k % 3 + dx >= 0 && k % 3 + dx < 3)
+            k += dx;
+        h->key = k;
+    } else if (f == ADDRESS || f == IMPORT)
+        h->focus = SDL_clamp(f + dy, ADDRESS, IMPORT);
+    else if (f == PROFILE) {
+        if (dx && cfg->profile_count)
+            h->person = SDL_clamp(h->person + dx, 0, cfg->profile_count - 1);
+        if (dy > 0)
+            h->focus = PLAY;
+    } else if (f <= SETUP) {
+        if (dx)
+            h->focus = SDL_clamp(f + dx, PLAY, SETUP);
+        if (dy < 0 && cfg->profile_count) {
+            h->person = cfg->profile;
+            h->focus = PROFILE;
+        }
+        if (dy > 0)
+            h->focus = l->count && f != SETUP ? GAMES : ACCOUNT;
+    } else if (f == ACCOUNT) {
+        if (dy < 0)
+            h->focus = l->count ? SETUP : PLAY;
+        if (dy > 0 && l->count)
+            h->focus = GAMES;
+    } else if (f == GAMES) {
+        h->game = SDL_clamp(h->game + dx, 0, l->count - 1);
+        if (dy < 0)
+            h->focus = h->game >= 4 ? ACCOUNT : PLAY;
+    }
+}
+
+static bool connect_profile(AppConfig *cfg, const char *path, Home *h)
+{
+    if (!ui_valid_ipv4(h->address) || !ui_has_keys(cfg)) {
+        h->focus = ui_valid_ipv4(h->address) ? IMPORT : ADDRESS;
+        SDL_strlcpy(h->notice, "Set up the console and import a registration first.",
+                    sizeof(h->notice));
+        return false;
+    }
+    if (!save_console(path, h->address, cfg)) {
+        SDL_strlcpy(h->notice, "Could not save console settings.", sizeof(h->notice));
+        return false;
+    }
+    ui_reload_cfg(cfg, path);
+    return ui_has_keys(cfg) && cfg->host && !strcmp(cfg->host, h->address);
+}
+
+UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, ChiakiLog *log,
+                             const char *notice)
 {
     (void)log;
-    if (!cfg) return UI_RESULT_ERROR;
-
-    /* Pre-fill IP from config */
-    char ip[64] = {0};
-    if (cfg && cfg->host && cfg->host[0])
-        snprintf(ip, sizeof(ip), "%s", cfg->host);
-
-    /* Focus mapping:
-     *   Main page:  0=IP field, 13=Import, 14=Connect, 16=Settings
-     *   Keypad:     1..12=digit keys, 15=Done
-     */
-    int  focus   = 0;
-    bool editing = false;
-    char msg[256] = {0};
+    static bool used;
+    Home h = {.person = cfg->profile};
+    if (cfg->host)
+        SDL_strlcpy(h.address, cfg->host, sizeof(h.address));
     if (notice)
-        snprintf(msg, sizeof(msg), "%s", notice);
+        SDL_strlcpy(h.notice, notice, sizeof(h.notice));
+    if (!ui_valid_ipv4(h.address) || !ui_has_keys(cfg))
+        h.focus = cfg->profile_count > 1 ? PROFILE : ADDRESS;
+    if (cfg->last_profile_changed)
+        strcpy(h.notice, "Profiles changed. Choose who will play.");
+    bool pending = !used && cfg->auto_connect && !cfg->last_profile_changed && h.focus == PLAY;
+    used |= pending;
+    Uint32 deadline = SDL_GetTicks() + cfg->auto_connect_delay_ms;
+    Library l = {0};
+    library_open(&l, cfg, path);
+    UIResult result = UI_RESULT_QUIT;
+    bool suppress = false;
+    for (;;) {
+        library_update(&l, r, cfg);
+        if (h.focus == LOGIN && l.persistent)
+            h.focus = PLAY;
 
-    /* Start with Connect focused if already ready */
-    if (ui_valid_ipv4(ip) && ui_has_keys(cfg))
-        focus = 14;
-
-    /* Auto-connect: once per launch, only when Connect would work right away.
-     * Any key or button press cancels the countdown and is otherwise ignored. */
-    static bool auto_connect_used = false;
-    bool   auto_pending  = false;
-    Uint32 auto_deadline = 0;
-    if (!auto_connect_used && cfg && cfg->auto_connect && focus == 14) {
-        auto_connect_used = true;
-        auto_pending  = true;
-        auto_deadline = SDL_GetTicks() + (Uint32)cfg->auto_connect_delay_ms;
-        app_log("[UI] Auto-connect to %s in %d ms (any input cancels)\n", ip, cfg->auto_connect_delay_ms);
-    }
-
-    while (1) {
-        /* Build lightweight debug status string */
-        char status[256];
-        snprintf(status, sizeof(status),
-            "host:%s  acct:%s  rk:%s  rpk:%s  rt:%s",
-            (cfg && cfg->host) ? cfg->host : "(null)",
-            (cfg && cfg->psn_account_id_b64) ? "OK" : "NO",
-            (cfg && cfg->registered_key_b64 && strlen(cfg->registered_key_b64) >= 8) ? "OK" : "NO",
-            (cfg && cfg->rp_key_b64) ? "OK" : "NO",
-            (cfg && cfg->psn_refresh_token) ? "OK" : "none");
-
-        bool has_keys   = ui_has_keys(cfg);
-        bool can_import = ui_valid_ipv4(ip);
-        bool can_connect= ui_valid_ipv4(ip) && has_keys;
-
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) return UI_RESULT_QUIT;
-
-            if (auto_pending &&
-                (ev.type == SDL_KEYDOWN || ev.type == SDL_CONTROLLERBUTTONDOWN ||
-                 ev.type == SDL_JOYBUTTONDOWN || ev.type == SDL_MOUSEBUTTONDOWN)) {
-                auto_pending = false;
-                snprintf(msg, sizeof(msg), "Auto-connect cancelled.");
-                app_log("[UI] Auto-connect cancelled by input (event 0x%x)\n", ev.type);
+        if (!l.count && (h.focus == GAMES || h.focus == START))
+            h.focus = PLAY;
+        if (h.game >= l.count)
+            h.game = 0;
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT)
+                goto done;
+            SDL_Keycode k = menu_key(e);
+            if (pending && (e.type == SDL_KEYDOWN || e.type == SDL_CONTROLLERBUTTONDOWN ||
+                            e.type == SDL_JOYBUTTONDOWN || e.type == SDL_MOUSEBUTTONDOWN)) {
+                pending = false;
+                suppress = true;
+                strcpy(h.notice, "Auto-connect cancelled.");
                 continue;
             }
-
-            if (ev.type == SDL_KEYDOWN) {
-                SDL_Keycode sym = ev.key.keysym.sym;
-
-                /* Back key: close keypad if open, otherwise exit launcher */
-                if (sym == SDLK_AC_HOME) return UI_RESULT_QUIT;
-                if (sym == SDLK_ESCAPE || sym == WEBOS_KEY_BACK || sym == WEBOS_KEY_RED) {
-                    if (editing) { editing = false; focus = 0; continue; }
-                    return UI_RESULT_QUIT;
-                }
-
-                /* Navigation */
-                if (sym == SDLK_UP) {
-                    if (editing) {
-                        if (focus >= 1 && focus <= 12) {
-                            int row = (focus - 1) / 3;
-                            if (row > 0) focus -= 3;
-                        } else if (focus == 15) {
-                            focus = 10; /* "0" key */
-                        }
+            if (suppress)
+                continue;
+            if (k == SDLK_AC_HOME)
+                goto done;
+            if (!k || (e.type == SDL_KEYDOWN && e.key.repeat && (ok(k) || back(k))))
+                continue;
+            h.notice[0] = 0;
+            if (h.focus == LOGIN || h.focus == START) {
+                if (back(k) || ok(k)) {
+                    if (l.working || h.focus == LOGIN) {
+                        library_close(&l);
+                        library_open(&l, cfg, path);
                     } else {
-                        int last = PROFILE_FOCUS + cfg->profile_count - 1;
-                        if (focus == 13 || focus == 14)  focus = cfg->profile_count > 1 ? last : 0;
-                        else if (focus == 16)            focus = 13;
-                        else if (focus == PROFILE_FOCUS) focus = 0;
-                        else if (focus > PROFILE_FOCUS && focus <= last) focus--;
+                        l.connect = false;
+                        l.message[0] = 0;
                     }
-                } else if (sym == SDLK_DOWN) {
-                    if (editing) {
-                        if (focus >= 1 && focus <= 12) {
-                            int row = (focus - 1) / 3;
-                            if (row == 3) focus = 15;
-                            else          focus += 3;
-                        }
-                    } else {
-                        int last = PROFILE_FOCUS + cfg->profile_count - 1;
-                        if (focus == 0)               focus = cfg->profile_count > 1 ? PROFILE_FOCUS : 13;
-                        else if (focus == 13 || focus == 14) focus = 16;
-                        else if (focus >= PROFILE_FOCUS && focus < last) focus++;
-                        else if (focus == last)       focus = 14;
-                    }
-                } else if (sym == SDLK_LEFT) {
-                    if (editing) {
-                        if (focus >= 1 && focus <= 12) {
-                            int col = (focus - 1) % 3;
-                            if (col > 0) focus--;
-                        }
-                    } else {
-                        if (focus == 14) focus = 13;
-                    }
-                } else if (sym == SDLK_RIGHT) {
-                    if (editing) {
-                        if (focus >= 1 && focus <= 12) {
-                            int col = (focus - 1) % 3;
-                            if (col < 2) focus++;
-                        }
-                    } else {
-                        if (focus == 13) focus = 14;
-                    }
+                    h.focus = PLAY;
                 }
-
-                /* Physical keyboard IP entry */
-                if (focus == 0 || editing) {
-                    size_t len = strlen(ip);
-                    if (sym == SDLK_BACKSPACE) {
-                        if (len > 0) ip[len - 1] = '\0';
-                    } else if ((sym >= SDLK_0 && sym <= SDLK_9) ||
-                               (sym >= SDLK_KP_0 && sym <= SDLK_KP_9) ||
-                               sym == SDLK_PERIOD || sym == SDLK_KP_PERIOD) {
-                        if (len + 1 < sizeof(ip)) {
-                            char c;
-                            if      (sym == SDLK_PERIOD || sym == SDLK_KP_PERIOD) c = '.';
-                            else if (sym >= SDLK_0 && sym <= SDLK_9)              c = '0' + (char)(sym - SDLK_0);
-                            else                                                   c = '0' + (char)(sym - SDLK_KP_0);
-                            ip[len] = c; ip[len + 1] = '\0';
-                        }
+                continue;
+            }
+            if (back(k)) {
+                if (h.focus == EDIT)
+                    h.focus = ADDRESS;
+                else if (h.focus == ADDRESS || h.focus == IMPORT)
+                    h.focus = SETUP;
+                else
+                    goto done;
+                continue;
+            }
+            int dx = (k == SDLK_RIGHT) - (k == SDLK_LEFT), dy = (k == SDLK_DOWN) - (k == SDLK_UP);
+            if (dx || dy) {
+                move_focus(&h, cfg, &l, dx, dy);
+                continue;
+            }
+            if (h.focus == EDIT) {
+                int d = k >= SDLK_0 && k <= SDLK_9         ? k - SDLK_0
+                        : k >= SDLK_KP_1 && k <= SDLK_KP_9 ? k - SDLK_KP_1 + 1
+                        : k == SDLK_KP_0                   ? 0
+                                                           : -1;
+                int ch = d >= 0                                    ? '0' + d
+                         : k == SDLK_PERIOD || k == SDLK_KP_PERIOD ? '.'
+                         : k == SDLK_BACKSPACE                     ? 8
+                                                                   : 0;
+                if (ok(k)) {
+                    if (h.key == 12) {
+                        if (ui_valid_ipv4(h.address) && ui_has_keys(cfg)) {
+                            if (!save_console(path, h.address, NULL)) {
+                                strcpy(h.notice, "Could not save address.");
+                                h.focus = ADDRESS;
+                                continue;
+                            }
+                            library_close(&l);
+                            ui_reload_cfg(cfg, path);
+                            library_open(&l, cfg, path);
+                            h.focus = PLAY;
+                        } else
+                            h.focus = ui_valid_ipv4(h.address) ? IMPORT : ADDRESS;
+                        continue;
                     }
+                    ch = "123456789.0\b"[h.key];
                 }
-
-                /* Select / Activate */
-                if (sym == SDLK_RETURN || sym == SDLK_KP_ENTER || sym == SDLK_SPACE) {
-                    if (editing && focus >= 1 && focus <= 12) {
-                        /* Keypad digit press */
-                        static const char *K[12] = {
-                            "1","2","3","4","5","6","7","8","9",".","0","DEL"
-                        };
-                        const char *k = K[focus - 1];
-                        size_t len = strlen(ip);
-                        if (!strcmp(k, "DEL")) {
-                            if (len > 0) ip[len - 1] = '\0';
-                        } else if (len + 1 < sizeof(ip)) {
-                            char c = k[0];
-                            if (c == '.' || (c >= '0' && c <= '9'))
-                                { ip[len] = c; ip[len + 1] = '\0'; }
-                        }
-                    } else if (editing && focus == 15) {
-                        editing = false; focus = 0;
-                    } else if (!editing && focus == 0) {
-                        editing = true; focus = 1;
-                    } else if (!editing && focus >= PROFILE_FOCUS &&
-                               focus < PROFILE_FOCUS + cfg->profile_count) {
-                        config_use_profile(cfg, focus - PROFILE_FOCUS);
-                        app_log("[UI] Profile %d selected\n", cfg->profile + 1);
-                        if (ui_has_keys(cfg) && ui_valid_ipv4(ip)) focus = 14;
-                    } else if (!editing && focus == 13) {
-                        /* Import Config */
-                        if (!ui_valid_ipv4(ip)) {
-                            snprintf(msg, sizeof(msg), "Enter a valid PS5 IP address first.");
-                            focus = 0; continue;
-                        }
-                        if (!ui_write_host(config_path, ip)) {
-                            snprintf(msg, sizeof(msg), "Failed to write host to config.json");
-                            continue;
-                        }
-                        char ini_path[512];
-                        ui_build_ini_path(config_path, ini_path, sizeof(ini_path));
-                        ChiakiImportResult res = config_try_import_chiaki_ini(ini_path, config_path);
-                        switch (res) {
-                        case CI_FILE_NOT_FOUND:
-                            snprintf(msg, sizeof(msg), "chiaki-ng-Default.ini not found. Copy it to the TV first.");
-                            break;
-                        case CI_PARSE_ERROR:
-                            snprintf(msg, sizeof(msg), "Import failed: could not parse chiaki-ng INI.");
-                            break;
-                        case CI_WRITE_ERROR:
-                            snprintf(msg, sizeof(msg), "Import failed: could not write config.json.");
-                            break;
-                        case CI_SUCCESS:
-                        case CI_SUCCESS_NEEDS_HOST:
-                            snprintf(msg, sizeof(msg), "Import OK.  Press Connect.");
-                            ui_reload_cfg(cfg, config_path);
-                            if (cfg && cfg->host && cfg->host[0])
-                                snprintf(ip, sizeof(ip), "%s", cfg->host);
-                            if (ui_has_keys(cfg) && ui_valid_ipv4(ip))
-                                focus = 14;
-                            break;
-                        default:
-                            snprintf(msg, sizeof(msg), "Import complete.");
-                            ui_reload_cfg(cfg, config_path);
-                            break;
-                        }
-                    } else if (!editing && focus == 16) {
-                        /* Settings — drains Back events internally before returning */
-                        ui_run_settings(renderer, cfg, config_path);
-                        ui_reload_cfg(cfg, config_path);
-                        if (cfg && cfg->host && cfg->host[0])
-                            snprintf(ip, sizeof(ip), "%s", cfg->host);
-                        snprintf(msg, sizeof(msg), "Settings updated.");
-                        focus = (ui_has_keys(cfg) && ui_valid_ipv4(ip)) ? 14 : 0;
-                    } else if (!editing && focus == 14) {
-                        /* Connect */
-                        if (!ui_valid_ipv4(ip)) {
-                            snprintf(msg, sizeof(msg), "Enter a valid PS5 IP address.");
-                            focus = 0; continue;
-                        }
-                        if (!ui_write_host(config_path, ip)) {
-                            snprintf(msg, sizeof(msg), "Failed to save host to config.json");
-                            continue;
-                        }
-                        ui_reload_cfg(cfg, config_path);
-                        if (!ui_has_keys(cfg)) {
-                            snprintf(msg, sizeof(msg), "Missing registration keys. Import chiaki-ng-Default.ini first.");
-                            focus = 13; continue;
-                        }
-                        return UI_RESULT_CONNECT;
-                    }
+                size_t n = strlen(h.address);
+                if (ch == 8) {
+                    if (n)
+                        h.address[n - 1] = 0;
+                } else if (ch && n < 15) {
+                    h.address[n] = ch;
+                    h.address[n + 1] = 0;
                 }
-
-            } else if (ev.type == SDL_TEXTINPUT) {
-                if (focus == 0 || editing) {
-                    for (const char *p = ev.text.text; *p; p++) {
-                        char c = *p;
-                        if (!(isdigit((unsigned char)c) || c == '.')) continue;
-                        size_t len = strlen(ip);
-                        if (len + 1 < sizeof(ip)) { ip[len] = c; ip[len + 1] = '\0'; }
-                    }
+                continue;
+            }
+            if (!ok(k))
+                continue;
+            switch (h.focus) {
+            case PLAY:
+                if (connect_profile(cfg, path, &h)) {
+                    result = UI_RESULT_CONNECT;
+                    goto done;
                 }
-            } else if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
-                if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_B ||
-                    ev.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) {
-                    if (editing) { editing = false; focus = 0; continue; }
-                    return UI_RESULT_QUIT;
+                break;
+            case PROFILE:
+                library_close(&l);
+                config_use_profile(cfg, h.person);
+                library_open(&l, cfg, path);
+                h.focus = PLAY;
+                h.game = 0;
+                break;
+            case SETTINGS: {
+                bool before = cfg->ps5;
+                ui_run_settings(r, cfg, path);
+                if (before != cfg->ps5) {
+                    library_close(&l);
+                    library_open(&l, cfg, path);
                 }
-                SDL_Keycode fake_sym = 0;
-                if      (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP)    fake_sym = SDLK_UP;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN)  fake_sym = SDLK_DOWN;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT)  fake_sym = SDLK_LEFT;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) fake_sym = SDLK_RIGHT;
-                else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A)          fake_sym = SDLK_RETURN;
-                if (fake_sym) {
-                    SDL_Event fake; memset(&fake, 0, sizeof(fake));
-                    fake.type = SDL_KEYDOWN; fake.key.keysym.sym = fake_sym;
-                    SDL_PushEvent(&fake);
+                break;
+            }
+            case SETUP:
+                h.focus = ADDRESS;
+                break;
+            case ADDRESS:
+                h.focus = EDIT;
+                h.key = 0;
+                break;
+            case IMPORT: {
+                if (!ui_valid_ipv4(h.address)) {
+                    strcpy(h.notice, "Enter a valid address first.");
+                    h.focus = ADDRESS;
+                    break;
                 }
+                if (!save_console(path, h.address, NULL)) {
+                    strcpy(h.notice, "Could not save address.");
+                    break;
+                }
+                char ini[512];
+                ui_build_ini_path(path, ini, sizeof(ini));
+                ChiakiImportResult rc = config_try_import_chiaki_ini(ini, path);
+                if (rc == CI_SUCCESS || rc == CI_SUCCESS_NEEDS_HOST) {
+                    library_close(&l);
+                    ui_reload_cfg(cfg, path);
+                    config_use_profile(cfg, 0);
+                    library_open(&l, cfg, path);
+                    h.focus = PLAY;
+                    strcpy(h.notice, "Registration imported.");
+                } else
+                    strcpy(h.notice, rc == CI_FILE_NOT_FOUND
+                                         ? "Copy chiaki-ng-Default.ini to the TV first."
+                                     : rc == CI_PARSE_ERROR ? "Invalid registration file."
+                                                            : "Unable to save registration.");
+                break;
+            }
+            case ACCOUNT:
+                if (!ui_has_keys(cfg)) {
+                    h.focus = IMPORT;
+                    strcpy(h.notice, "Import a profile before signing in.");
+                    break;
+                }
+                if (!cfg->ps5) {
+                    strcpy(h.notice, "Game history is available for PS5 only.");
+                    break;
+                }
+                if (l.unavailable) {
+                    strcpy(h.notice,
+                           "Artwork and recent games need PSN sign-in, unavailable in this build.");
+                    break;
+                }
+                if (!l.working) {
+                    h.focus = l.persistent ? PLAY : LOGIN;
+                    library_request(&l, l.signed_in && !l.persistent ? -4 : -1);
+                } else
+                    strcpy(h.notice, "Checking console. Please try again in a moment.");
+                break;
+            case GAMES:
+                if (!l.working || l.loading_covers) {
+                    h.focus = START;
+                    library_request(&l, h.game);
+                } else
+                    strcpy(h.notice, "Finishing game list…");
+                break;
             }
         }
-
-        if (auto_pending) {
-            Uint32 now = SDL_GetTicks();
-            if ((Sint32)(now - auto_deadline) >= 0) {
-                auto_pending = false;
-                /* Same steps as pressing Connect */
-                if (ui_valid_ipv4(ip) && ui_write_host(config_path, ip)) {
-                    ui_reload_cfg(cfg, config_path);
-                    if (ui_has_keys(cfg)) {
-                        app_log("[UI] Auto-connect: connecting to %s\n", ip);
-                        return UI_RESULT_CONNECT;
-                    }
-                }
-                snprintf(msg, sizeof(msg), "Auto-connect failed. Press Connect.");
-                app_log("[UI] Auto-connect aborted: host or keys not usable\n");
-            } else {
-                Uint32 left = auto_deadline - now;
-                snprintf(msg, sizeof(msg), "Connecting to %s in %u s ... press any button to cancel",
-                         ip, (unsigned)((left + 999) / 1000));
+        suppress = false;
+        if (l.connect) {
+            l.connect = false;
+            h.focus = PLAY;
+            if (connect_profile(cfg, path, &h)) {
+                result = UI_RESULT_CONNECT;
+                break;
             }
         }
-
-        render_setup_screen(renderer, cfg, status, ip, focus, msg,
-                             has_keys, can_import, can_connect, editing);
-        SDL_RenderPresent(renderer);
+        if (pending) {
+            int left = (Sint32)(deadline - SDL_GetTicks());
+            if (left <= 0) {
+                pending = false;
+                if (connect_profile(cfg, path, &h)) {
+                    result = UI_RESULT_CONNECT;
+                    break;
+                }
+            } else
+                snprintf(h.notice, sizeof(h.notice),
+                         "Connecting in %d s     •     Press any button to cancel",
+                         (left + 999) / 1000);
+        }
+        home_screen(r, cfg, &h, &l);
+        SDL_RenderPresent(r);
         SDL_Delay(16);
     }
+done:
+    library_close(&l);
+    return result;
 }

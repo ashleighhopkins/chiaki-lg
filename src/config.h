@@ -47,6 +47,7 @@ typedef struct {
     char    *psn_refresh_token; // selected profile's long-lived OAuth2 refresh token (optional)
     AppProfile *profiles;       // [0] = the top-level keys, then the "profiles" array
     int      profile_count;
+    bool     last_profile_changed;
     int      profile;           // selected profile
 } AppConfig;
 
@@ -54,3 +55,6 @@ int  config_load(AppConfig *cfg, const char *path);
 void config_free(AppConfig *cfg);
 // Select a profile (out of range = the first one) and point the key fields at it.
 void config_use_profile(AppConfig *cfg, int profile);
+
+struct json_object;
+int config_save(const char *path, struct json_object *root);

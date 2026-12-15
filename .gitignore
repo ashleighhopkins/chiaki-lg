@@ -6,3 +6,7 @@ third-party/
 *.a
 *.log
 /tmp/
+
+!third-party/
+third-party/*
+!third-party/vendor/

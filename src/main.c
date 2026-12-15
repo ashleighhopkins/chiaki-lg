@@ -1,3 +1,4 @@
+#include "paint.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,6 +136,15 @@ static const char *chiaki_level_str(ChiakiLogLevel level)
 
 static void log_cb(ChiakiLogLevel level, const char *msg, void *user)
 {
+    if (!msg || strstr(msg, "Authorization") || strstr(msg, "Cookie") ||
+        strstr(msg, "token") || strstr(msg, "account_id") ||
+        strstr(msg, "host-id") || strstr(msg, "user-credential"))
+        return;
+    for (const char *p = msg; *p; p++) {
+        unsigned a, b, c, d;
+        if (*p >= '0' && *p <= '9' && sscanf(p, "%u.%u.%u.%u", &a, &b, &c, &d) == 4)
+            return;
+    }
     const char *lvl = chiaki_level_str(level);
     fprintf(stderr, "[CHIAKI][%s] %s\n", lvl, msg);
     if (g_log_file) {
@@ -257,7 +267,6 @@ static void do_wakeup(AppConfig *cfg, ChiakiLog *log)
     }
 
     // Send unicast to the PS5's IP address.
-    app_log("[WAKEUP] Sending packet (unicast) to %s\n", cfg->host);
     ChiakiErrorCode err = chiaki_discovery_wakeup(log, NULL, cfg->host,
                                                   credential, cfg->ps5);
     if (err != CHIAKI_ERR_SUCCESS)
@@ -272,7 +281,6 @@ static void do_wakeup(AppConfig *cfg, ChiakiLog *log)
     if (last_dot)
     {
         strcpy(last_dot + 1, "255");
-        app_log("[WAKEUP] Sending packet (broadcast) to %s\n", broadcast);
         err = chiaki_discovery_wakeup(log, NULL, broadcast, credential, cfg->ps5);
         if (err != CHIAKI_ERR_SUCCESS)
             app_log_always("[WAKEUP] Broadcast failed: %s\n", chiaki_error_string(err));
@@ -368,8 +376,10 @@ static void psn_curl_common(CURL *curl, CurlBuf *resp)
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA,     resp);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,       15L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    if (getenv("CURL_CA_BUNDLE"))
+        curl_easy_setopt(curl, CURLOPT_CAINFO, getenv("CURL_CA_BUNDLE"));
 }
 
 // ── Token refresh ────────────────────────────────────────────────────────────
@@ -381,7 +391,7 @@ static char *psn_refresh_access_token(const char *refresh_token)
     const char *token = refresh_token;
     if (strncmp(token, "v3.", 3) == 0) {
         token += 3;
-        app_log_always("[PSN] Stripped 'v3.' prefix from refresh token\n");
+
     }
 
     char *enc_token = curl_easy_escape(curl, token, 0);
@@ -432,9 +442,7 @@ static char *psn_refresh_access_token(const char *refresh_token)
         }
         free(resp.buf);
     }
-    if (access_token)
-        app_log_always("[PSN] Token refresh OK (len=%zu)\n", strlen(access_token));
-    else
+    if (!access_token)
         app_log_always("[PSN] Could not parse access_token\n");
     return access_token;
 }
@@ -488,13 +496,8 @@ static char *psn_list_devices(const char *access_token)
                 struct json_object *device_obj, *duid_obj;
 
                 // Name is nested: client.device.name
-                const char *dname = "?";
                 bool rp_enabled = false;
                 if (json_object_object_get_ex(client, "device", &device_obj)) {
-                    struct json_object *name_obj;
-                    if (json_object_object_get_ex(device_obj, "name", &name_obj))
-                        dname = json_object_get_string(name_obj);
-
                     // Check enabledFeatures array for "remotePlay"
                     struct json_object *features;
                     if (json_object_object_get_ex(device_obj, "enabledFeatures", &features)) {
@@ -510,20 +513,12 @@ static char *psn_list_devices(const char *access_token)
                     }
                 }
 
-                app_log_always("[PSN]   [%d] name=%s  remotePlay=%d\n", i, dname, rp_enabled);
 
                 if (rp_enabled && !duid) {
                     if (json_object_object_get_ex(client, "duid", &duid_obj))
                         duid = strdup(json_object_get_string(duid_obj));
                 }
             }
-        } else {
-            app_log_always("[PSN] No 'clients' key — top-level keys:");
-            json_object_object_foreach(root, key, val) {
-                (void)val;
-                app_log_always(" %s", key);
-            }
-            app_log_always("\n");
         }
         json_object_put(root);
     }
@@ -722,7 +717,6 @@ static bool psn_start_session(const char *access_token,
     // and will return 4xx/202 but won't reliably wake the console.
 
     const char *url = PSN_COMMAND_URL;
-    app_log_always("[PSN] Session command URL: %s\n", url);
 
     char auth_hdr[512];
     snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", access_token);
@@ -1412,6 +1406,7 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
 
     while (!g_session_ended && res.user == USER_NONE)
     {
+        input_set_menu_keys(input_ctx, !g_have_video_frame);
         if (g_should_exit)
             res.user = USER_EXIT;
         if (res.user == USER_NONE && g_pin_requested)
@@ -1685,6 +1680,7 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
         app_log_always("[APP] Session attempt %d (%s %d of %d)\n", attempt,
                        lost ? "reconnect" : "connect", failures + 1, RECONNECT_MAX_ATTEMPTS);
 
+        input_set_menu_keys(input_ctx, true);
         SessionResult res = run_session(cfg, &info, chiaki_log, input_ctx, stats_overlay,
                                         title, lost ? title : "Starting stream",
                                         failures || lost ? detail : "Please wait");
@@ -1726,11 +1722,13 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
                        chiaki_quit_reason_string(res.reason), (unsigned)delay);
         snprintf(detail, sizeof(detail), "Retrying in %u s - press BACK to cancel",
                  (unsigned)(delay / 1000));
+        input_set_menu_keys(input_ctx, true);
         user = wait_with_status(delay, lost ? "Disconnected" : "Could not connect", detail);
         if (user != USER_NONE)
             break;
     }
 
+    input_set_menu_keys(input_ctx, false);
     mic_free(g_mic);
     g_mic = NULL;
     return user == USER_EXIT ? USER_EXIT : USER_CANCEL;
@@ -1794,8 +1792,8 @@ int main(int argc, char *argv[])
         g_log_file = NULL;
     }
 
-    app_log_always("[APP] Connecting to %s  ps5=%d  %dx%d@%dfps\n",
-            cfg.host, cfg.ps5, cfg.video_width, cfg.video_height, cfg.video_fps);
+    app_log_always("[APP] Connecting  ps5=%d  %dx%d@%dfps\n",
+            cfg.ps5, cfg.video_width, cfg.video_height, cfg.video_fps);
 
     // ── SS4S module auto-detection ───────────────────────────────────────────
     // If config says "auto" (the default), detect the webOS version now and
@@ -1913,7 +1911,8 @@ int main(int argc, char *argv[])
     // without the user closing the app, so Connect works without a restart.
     char notice[192] = "";
     bool ss4s_ready = false;
-    InputContext *input_ctx = NULL;   // kept from the first Connect until exit
+    InputContext *input_ctx = input_init();
+    g_input_ctx = input_ctx;
     while (!g_should_exit)
     {
         app_log("[APP] Showing launcher UI\n");
@@ -1921,7 +1920,8 @@ int main(int argc, char *argv[])
         SDL_RenderClear(g_renderer);
         SDL_RenderPresent(g_renderer);
         SDL_SetWindowSize(g_window, cfg.video_width, cfg.video_height);
-        input_set_menu_keys(input_ctx, true);   // the pad stays grabbed after a stream
+        SDL_RenderSetLogicalSize(g_renderer, 1920, 1080);
+        input_set_menu_keys(input_ctx, true);
         UIResult ui_result = ui_run_registration(g_renderer, &cfg, config_path, &chiaki_log,
                                                  notice[0] ? notice : NULL);
         input_set_menu_keys(input_ctx, false);
@@ -1969,6 +1969,7 @@ int main(int argc, char *argv[])
     if (ss4s_ready)
         SS4S_Quit();
 
+    paint_free();
     SDL_DestroyRenderer(g_renderer);
     SDL_DestroyWindow(g_window);
     SDL_Quit();

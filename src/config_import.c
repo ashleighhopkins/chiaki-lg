@@ -1,3 +1,5 @@
+#include "config.h"
+#include <json-c/json.h>
 /* config_import.c — Auto-import chiaki-ng Windows/Linux settings export
  *
  * Workflow (TV-native):
@@ -256,108 +258,6 @@ static void process_line(IniData *d, const char *section,
     }
 }
 
-/* ── Minimal host extraction from existing config.json ───────────────────────
- * We only need to preserve "host" (and optionally video params).
- * We avoid pulling json-c in here by doing a simple search, since config_load
- * has not been called yet at import time.
- */
-static void extract_existing_host(const char *config_path,
-                                  char *host_out, size_t host_len,
-                                  int *width, int *height, int *fps,
-                                  char *refresh_out, size_t refresh_len)
-{
-    *host_out = '\0';
-    if (refresh_out && refresh_len)
-        *refresh_out = '\0';
-    *width = 1920;
-    *height = 1080;
-    *fps = 60;
-
-    FILE *f = fopen(config_path, "r");
-    if (!f)
-        return;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-
-    /* Find "host": "..." */
-    const char *p = strstr(buf, "\"host\"");
-    if (p)
-    {
-        p = strchr(p + 6, '"');
-        if (p)
-        {
-            p++;
-            const char *e = strchr(p, '"');
-            if (e && (size_t)(e - p) < host_len)
-            {
-                memcpy(host_out, p, (size_t)(e - p));
-                host_out[e - p] = '\0';
-            }
-        }
-    }
-
-    /* Optional: preserve existing PSN refresh token */
-    if (refresh_out && refresh_len)
-    {
-        const char *rp = strstr(buf, "\"psn_refresh_token\"");
-        if (rp)
-        {
-            rp = strchr(rp + 18, '"');
-            if (rp)
-            {
-                rp++;
-                const char *re = strchr(rp, '"');
-                if (re && (size_t)(re - rp) < refresh_len)
-                {
-                    memcpy(refresh_out, rp, (size_t)(re - rp));
-                    refresh_out[re - rp] = '\0';
-                }
-            }
-        }
-    }
-
-    /* Optional: preserve video dimensions */
-    const char *wp = strstr(buf, "\"video_width\"");
-    if (wp)
-    {
-        int v = atoi(strchr(wp, ':') + 1);
-        if (v > 0)
-            *width = v;
-    }
-    const char *hp = strstr(buf, "\"video_height\"");
-    if (hp)
-    {
-        int v = atoi(strchr(hp, ':') + 1);
-        if (v > 0)
-            *height = v;
-    }
-    const char *fp2 = strstr(buf, "\"video_fps\"");
-    if (fp2)
-    {
-        int v = atoi(strchr(fp2, ':') + 1);
-        if (v > 0)
-            *fps = v;
-    }
-}
-
-/* ── JSON string escape ──────────────────────────────────────────────────────
- * Minimal escaping for values we write into JSON.
- */
-static void json_str(const char *in, char *out, size_t out_len)
-{
-    size_t j = 0;
-    for (; *in && j + 3 < out_len; in++)
-    {
-        unsigned char c = (unsigned char)*in;
-        if (c == '"' || c == '\\')
-            out[j++] = '\\';
-        out[j++] = (char)c;
-    }
-    out[j] = '\0';
-}
-
 /* ══════════════════════════════════════════════════════════════════════════════
  * config_try_import_chiaki_ini()
  *
@@ -477,7 +377,6 @@ ChiakiImportResult config_try_import_chiaki_ini(
         return CI_PARSE_ERROR;
     }
     b64_encode(raw, (size_t)rk_len, registered_key_b64);
-    app_log_always("[IMPORT] registered_key: %d bytes → %s\n", rk_len, registered_key_b64);
 
     int rpk_len = parse_qt_bytearray(d.rp_key, raw, sizeof(raw));
     if (rpk_len < 0)
@@ -486,7 +385,6 @@ ChiakiImportResult config_try_import_chiaki_ini(
         return CI_PARSE_ERROR;
     }
     b64_encode(raw, (size_t)rpk_len, rp_key_b64);
-    app_log_always("[IMPORT] rp_key: %d bytes → %s\n", rpk_len, rp_key_b64);
 
     if (d.server_mac[0])
     {
@@ -496,87 +394,41 @@ ChiakiImportResult config_try_import_chiaki_ini(
             snprintf(ps5_mac, sizeof(ps5_mac),
                      "%02x:%02x:%02x:%02x:%02x:%02x",
                      raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
-            app_log_always("[IMPORT] ps5_mac: %s\n", ps5_mac);
         }
     }
 
     bool ps5 = (d.target >= 1000000);
 
     /* ── Preserve host and video settings from any existing config.json ───── */
-    char host[256];
-    int vid_w, vid_h, vid_fps;
-    char existing_refresh[2048] = "";
-    extract_existing_host(config_path, host, sizeof(host), &vid_w, &vid_h, &vid_fps,
-                          existing_refresh, sizeof(existing_refresh));
-
-    if (host[0])
-        app_log_always("[IMPORT] Preserving existing host: %s\n", host);
-    else
-        app_log_always("[IMPORT] No existing host — will need to be set manually\n");
-
-    /* ── Write config.json ────────────────────────────────────────────────── */
-    char esc_host[256], esc_psn[256], esc_rk[512], esc_rpk[512], esc_mac[64], esc_rt[4096];
-    json_str(host, esc_host, sizeof(esc_host));
-    json_str(d.psn_account_id, esc_psn, sizeof(esc_psn));
-    json_str(registered_key_b64, esc_rk, sizeof(esc_rk));
-    json_str(rp_key_b64, esc_rpk, sizeof(esc_rpk));
-    json_str(ps5_mac, esc_mac, sizeof(esc_mac));
-
-    const char *refresh = d.psn_refresh_token[0] ? d.psn_refresh_token : existing_refresh;
-    json_str(refresh, esc_rt, sizeof(esc_rt));
-
-    int bitrate = (d.bitrate >= 2000 && d.bitrate <= 100000) ? d.bitrate : 15000;
-    const char *codec = d.codec[0] ? d.codec : (ps5 ? "h265" : "h264");
-
-    FILE *out = fopen(config_path, "w");
-    if (!out)
-    {
-        app_log_always("[IMPORT] ERROR: Cannot write %s\n", config_path);
-        return CI_WRITE_ERROR;
+    struct json_object *root = json_object_from_file(config_path);
+    if (!root) return CI_WRITE_ERROR;
+    const char *host = json_object_get_string(json_object_object_get(root, "host"));
+    bool has_host = host && host[0];
+    const char *old = json_object_get_string(json_object_object_get(root, "psn_account_id"));
+    bool same = old && !strcmp(old, d.psn_account_id);
+    if (!same) {
+        json_object_object_del(root, "psn_refresh_token");
+        json_object_object_del(root,"psn_session_v1");
+        json_object_object_del(root, "library_token");
+        json_object_object_del(root, "library_access");
+        json_object_object_del(root, "library_until");
+        json_object_object_del(root, "name");
     }
-
-    fprintf(out,
-            "{\n"
-            "    \"host\": \"%s\",\n"
-            "    \"ps5\": %s,\n"
-            "    \"psn_account_id\": \"%s\",\n"
-            "    \"registered_key\": \"%s\",\n"
-            "    \"rp_key\": \"%s\",\n"
-            "    \"rp_key_type\": %d,\n"
-            "    \"video_width\": %d,\n"
-            "    \"video_height\": %d,\n"
-            "    \"video_fps\": %d,\n"
-            "    \"video_bitrate\": %d,\n"
-            "    \"video_codec\": \"%s\",\n"
-            "    \"audio_volume\": 100,\n"
-            "    \"wakeup\": %s,\n"
-            "    \"ps5_mac\": \"%s\",\n"
-            "    \"wakeup_delay_ms\": 30000,\n"
-            "    \"sleep_on_exit\": %s,\n"
-            "    \"log_level\": \"warning\",\n"
-            "    \"psn_refresh_token\": \"%s\",\n"
-            "    \"ss4s_module\": \"ndl-webos5\"\n"
-            "}\n",
-            esc_host,
-            ps5 ? "true" : "false",
-            esc_psn,
-            esc_rk,
-            esc_rpk,
-            d.rp_key_type,
-            vid_w, vid_h, vid_fps,
-            bitrate,
-            codec,
-            ps5_mac[0] ? "true" : "false",
-            esc_mac,
-            d.sleep_on_exit ? "true" : "false",
-            esc_rt);
-    fclose(out);
-
-    app_log_always("[IMPORT] config.json written: host=%s ps5=%d rp_key_type=%d "
-                   "codec=%s bitrate=%d sleep_on_exit=%d mac=%s\n",
-                   host[0] ? host : "(not set)", ps5,
-                   d.rp_key_type, codec, bitrate, d.sleep_on_exit,
-                   ps5_mac[0] ? ps5_mac : "(none)");
+    json_object_object_add(root, "ps5", json_object_new_boolean(ps5));
+    json_object_object_add(root, "psn_account_id", json_object_new_string(d.psn_account_id));
+    json_object_object_add(root, "registered_key", json_object_new_string(registered_key_b64));
+    json_object_object_add(root, "rp_key", json_object_new_string(rp_key_b64));
+    json_object_object_add(root, "rp_key_type", json_object_new_int(d.rp_key_type));
+    json_object_object_add(root, "video_bitrate", json_object_new_int(d.bitrate >= 2000 && d.bitrate <= 100000 ? d.bitrate : 15000));
+    json_object_object_add(root, "video_codec", json_object_new_string(d.codec[0] ? d.codec : (ps5 ? "h265" : "h264")));
+    json_object_object_add(root, "ps5_mac", json_object_new_string(ps5_mac));
+    json_object_object_add(root, "wakeup", json_object_new_boolean(ps5_mac[0] != 0));
+    json_object_object_add(root, "sleep_on_exit", json_object_new_boolean(d.sleep_on_exit));
+    if (d.psn_refresh_token[0])
+        json_object_object_add(root, "psn_refresh_token", json_object_new_string(d.psn_refresh_token));
+    int rc = config_save(config_path, root);
+    json_object_put(root);
+    if (rc) return CI_WRITE_ERROR;
 
     /* ── Rename INI so we don't re-import on next auto-launch ────────────── */
     if (from_original)
@@ -593,5 +445,5 @@ ChiakiImportResult config_try_import_chiaki_ini(
         app_log_always("[IMPORT] Re-imported from %s (already renamed)\n", actual_path);
     }
 
-    return host[0] ? CI_SUCCESS : CI_SUCCESS_NEEDS_HOST;
+    return has_host ? CI_SUCCESS : CI_SUCCESS_NEEDS_HOST;
 }

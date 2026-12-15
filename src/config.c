@@ -1,4 +1,7 @@
 #include "config.h"
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,8 +61,10 @@ static int config_write_defaults(const char *path)
     char *slash = strrchr(dir, '/');
     if (slash) { *slash = '\0'; mkdir(dir, 0755); }
 
-    FILE *f = fopen(path, "w");
-    if (!f) return -1;
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return -1; }
     fprintf(f,
         "{\n"
         "  \"host\": \"\",\n"
@@ -83,7 +88,7 @@ static int config_write_defaults(const char *path)
         "  \"log_level\": \"warning\",\n"
         "  \"psn_refresh_token\": \"\"\n"
         "}\n");
-    fclose(f);
+    if (fclose(f)) return -1;
     fprintf(stderr, "[CONFIG] Created default config at %s\n", path);
     return 0;
 }
@@ -92,7 +97,13 @@ int config_load(AppConfig *cfg, const char *path)
 {
     memset(cfg, 0, sizeof(*cfg));
 
+    struct stat st;
+    bool exists = lstat(path, &st) == 0;
+    if (exists && (!S_ISREG(st.st_mode) || chmod(path, 0600) ||
+                   stat(path, &st) || (st.st_mode & 0777) != 0600)) return -1;
+    if (!exists && errno != ENOENT) return -1;
     struct json_object *root = json_object_from_file(path);
+    if (exists && !root) return -1;
     if (!root)
     {
         fprintf(stderr, "[CONFIG] Config not found at %s — creating defaults\n", path);
@@ -126,7 +137,17 @@ int config_load(AppConfig *cfg, const char *path)
         if (json_object_is_type(entry, json_type_object))
             profile_load(&cfg->profiles[cfg->profile_count++], entry);
     }
-    config_use_profile(cfg, 0);
+    int selected = json_get_int(root, "last_profile", 0);
+    struct json_object *identity;
+    if (selected >= 0 && selected < cfg->profile_count &&
+        json_object_object_get_ex(root, "last_account", &identity) &&
+        (!cfg->profiles[selected].psn_account_id_b64 || !json_object_get_string(identity) ||
+         strcmp(cfg->profiles[selected].psn_account_id_b64, json_object_get_string(identity)))) {
+        cfg->last_profile_changed = true;
+        selected = 0;
+    }
+    if (selected < 0 || selected >= cfg->profile_count) cfg->last_profile_changed = true;
+    config_use_profile(cfg, selected);
 
     cfg->video_width      = json_get_int(root,  "video_width",      1920);
     cfg->video_height     = json_get_int(root,  "video_height",     1080);
@@ -198,9 +219,9 @@ int config_load(AppConfig *cfg, const char *path)
 
     json_object_put(root);
 
-    fprintf(stderr, "[CONFIG] Loaded: host=%s ps5=%d %dx%d@%dfps %dkbps "
+    fprintf(stderr, "[CONFIG] Loaded: ps5=%d %dx%d@%dfps %dkbps "
             "wakeup=%d psn_wakeup=%s profiles=%d sleep_on_exit=%d auto_connect=%d/%dms hevc_rps_keep=%d enable_dualsense=%d dualsense_haptics=%d dualsense_mic=%d log_level=0x%x\n",
-            cfg->host ? cfg->host : "(null)", cfg->ps5,
+            cfg->ps5,
             cfg->video_width, cfg->video_height,
             cfg->video_fps, cfg->video_bitrate,
             cfg->wakeup,
@@ -240,4 +261,19 @@ void config_free(AppConfig *cfg)
     free(cfg->ss4s_module);
     free(cfg->video_codec);
     memset(cfg, 0, sizeof(*cfg));
+}
+int config_save(const char *path, struct json_object *root)
+{
+    char temp[1024];
+    if (snprintf(temp, sizeof(temp), "%s.XXXXXX", path) >= (int)sizeof(temp)) return -1;
+    int fd = mkstemp(temp);
+    if (fd < 0) return -1;
+    struct stat st;
+    int rc = fchmod(fd, 0600) || fstat(fd, &st) || (st.st_mode & 0777) != 0600 ||
+             json_object_to_fd(fd, root, JSON_C_TO_STRING_PRETTY) || fsync(fd);
+    if (close(fd) || rc || rename(temp, path)) {
+        unlink(temp);
+        return -1;
+    }
+    return 0;
 }

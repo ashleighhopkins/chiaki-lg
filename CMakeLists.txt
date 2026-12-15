@@ -136,6 +136,12 @@ add_executable(chiaki-webos
     src/mic.c
     src/ds5_haptics.c
     src/ui.c
+    src/paint.c
+    src/art.c
+    src/library.c
+    src/library_http.c
+    src/session_store.c
+    third-party/vendor/qrcodegen.c
     src/stats.c
 )
 
@@ -147,6 +153,7 @@ set_target_properties(chiaki-webos PROPERTIES
 )
 
 target_include_directories(chiaki-webos PRIVATE
+    "${CMAKE_SOURCE_DIR}/third-party/vendor"
     src/
     "${CHIAKI_SOURCE_DIR}/lib/include"
     "${WEBOS_STAGING_DIR}/include"
@@ -154,6 +161,17 @@ target_include_directories(chiaki-webos PRIVATE
     ${SDL2_INCLUDE_DIRS}
     ${JSONC_INCLUDE_DIRS}
 )
+
+set(CHIAKI_PSN_ARCHIVE "$ENV{CHIAKI_PSN_ARCHIVE}" CACHE FILEPATH "Account library built by tools/build-psn-core.py")
+if(CHIAKI_PSN_ARCHIVE)
+    get_filename_component(PSN_DIR "${CHIAKI_PSN_ARCHIVE}" DIRECTORY)
+    target_link_libraries(chiaki-webos PRIVATE "${CHIAKI_PSN_ARCHIVE}"
+        "${PSN_DIR}/rt/lib/libc++.a" "${PSN_DIR}/rt/lib/libc++abi.a" rt)
+    target_link_options(chiaki-webos PRIVATE -Wl,--gc-sections)
+    install(FILES "${PSN_DIR}/core-licenses.txt" DESTINATION .)
+else()
+    target_sources(chiaki-webos PRIVATE src/signin.c)
+endif()
 
 target_link_libraries(chiaki-webos PRIVATE
     chiaki-lib
@@ -184,16 +202,28 @@ target_link_options(chiaki-webos PRIVATE
 # ── Install ───────────────────────────────────────────────────────────────────
 install(TARGETS chiaki-webos RUNTIME DESTINATION .)
 install(FILES
+    third-party/vendor/Inter-Medium.ttf
+    third-party/vendor/Inter-SemiBold.ttf
+    third-party/vendor/LICENSE.txt
+    third-party/vendor/cacert.pem
+    third-party/vendor/NOTICE.txt
+    packaging/console-ps5.png
+    packaging/console-ps4.png
+    packaging/Console-CREDITS.txt
     packaging/appinfo.json
     packaging/icon.png
     packaging/largeIcon.png
     DESTINATION .
 )
 # Install ss4s module .so files into lib/ alongside the binary
+install(DIRECTORY "${CMAKE_BINARY_DIR}/ss4s_build/modules/lib/"
+    DESTINATION lib OPTIONAL
+    FILES_MATCHING PATTERN "ss4s*.so*" PATTERN "ss4s_modules.ini"
+)
 install(DIRECTORY "${CMAKE_BINARY_DIR}/lib/"
     DESTINATION lib
     OPTIONAL
-    FILES_MATCHING PATTERN "ss4s-*.so*"
+    FILES_MATCHING PATTERN "ss4s*.so*" PATTERN "ss4s_modules.ini"
 )
 
 # ── IPK packaging via ares-package ────────────────────────────────────────────
