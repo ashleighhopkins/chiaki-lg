@@ -334,6 +334,19 @@ static void check_launcher(void)
     assert(!config_load(&cfg, path) && cfg.profile == 1);
     send_key(SDLK_ESCAPE);
     assert(ui_run_registration(r, &cfg, path, NULL, NULL) == UI_RESULT_QUIT);
+    assert(!cfg.auto_bitrate && cfg.video_bitrate == 15000);
+    for (int pass = 0; pass < 2; pass++) {
+        send_key(SDLK_DOWN);
+        send_key(SDLK_DOWN);
+        send_key(SDLK_RETURN);
+        send_key(SDLK_ESCAPE);
+        ui_run_settings(r, &cfg, path);
+        config_free(&cfg);
+        assert(!config_load(&cfg, path) && cfg.profile == 1);
+        assert(cfg.video_bitrate == 15000 && cfg.auto_bitrate == (pass == 0));
+        assert(ui_find_bitrate_idx(&cfg) == (pass == 0 ? AUTO_BITRATE : 2));
+    }
+    puts("Auto, manual and profile persistence passed");
     for (int i = 0; i < 9; i++) {
         send_key(SDLK_RIGHT);
         send_key(SDLK_DOWN);
@@ -392,6 +405,10 @@ int main(void)
     snap("address");
     ui_render_settings_screen(r, &cfg, SET_CODEC, "Saved", 1, 1, 2, 1, 2);
     snap("settings");
+    cfg.auto_bitrate = true;
+    ui_render_settings_screen(r, &cfg, SET_BITRATE, "Saved", 1, 1, AUTO_BITRATE, 1, 2);
+    snap("auto");
+    cfg.auto_bitrate = false;
     render_pin_prompt(r, false, 0, 0);
     snap("pin");
     render_pin_prompt(r, true, 0, 9);
@@ -413,6 +430,12 @@ int main(void)
         r,
         "1080p   •   HEVC   •   60 fps\nBitrate     15.0 Mbps\nLatency    4.2 ms\nPacket loss    0.0%");
     snap("stats");
+    stream();
+    ui_render_stats_overlay(
+        r,
+        "Auto: requested 15 Mbps\nVideo loss: 3.2%   Next: 10 Mbps\nVideo: 1920x1080  H.265\nBitrate: "
+        "8.90 Mbps  (V 8.70 / A 0.20)\nFPS: 59.9\nLatency: ~4 ms (SS4S avg)\nVideo feed errors: 0");
+    snap("auto-stats");
     stream();
     ui_render_hint(r, "Press UP on remote for stream stats", 1);
     snap("hint");

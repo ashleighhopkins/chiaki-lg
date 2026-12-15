@@ -34,6 +34,7 @@ void stats_set_video_format(StreamStatsCounters *c, int w, int h, int fps, int c
 typedef struct StatsOverlay
 {
     bool enabled;
+    bool automatic;
 
     uint32_t last_sample_ms;
     uint64_t last_video_bytes;

@@ -1,4 +1,6 @@
 #include "ui.h"
+#include "quality.h"
+#include <time.h>
 #include "config.h"
 
 #include <SDL2/SDL.h>
@@ -40,7 +42,8 @@ static const ResOption RES_OPTIONS[] = {
     {3840, 2160, "2160p"},
 };
 static const int FPS_OPTIONS[] = {30, 60};
-static const int BITRATE_OPTIONS[] = {5000, 10000, 15000, 25000, 35000, 45000};
+static const int BITRATE_OPTIONS[] = {5000, 10000, 15000, 25000, 35000, 45000, 0};
+enum { AUTO_BITRATE = SDL_arraysize(BITRATE_OPTIONS) - 1 };
 static const char *CODEC_OPTIONS[] = {"h264", "h265", "h265_hdr"};
 static const char *CODEC_LABELS[] = {"H.264 (AVC)", "H.265 (HEVC)", "H.265 HDR"};
 static const char *LOG_LEVEL_STRS[] = {"off", "error", "warning", "info", "verbose", "debug"};
@@ -94,14 +97,14 @@ static int ui_find_fps_idx(const AppConfig *cfg)
             return i;
     return 1;
 }
-static int ui_find_bitrate_idx(const AppConfig *cfg)
+static int ui_manual_bitrate_idx(const AppConfig *cfg)
 {
     int br = cfg ? cfg->video_bitrate : 15000;
-    for (int i = 0; i < (int)(sizeof(BITRATE_OPTIONS) / sizeof(BITRATE_OPTIONS[0])); i++)
+    for (int i = 0; i < AUTO_BITRATE; i++)
         if (BITRATE_OPTIONS[i] == br)
             return i;
     int best = 2, best_diff = 1000000;
-    for (int i = 0; i < (int)(sizeof(BITRATE_OPTIONS) / sizeof(BITRATE_OPTIONS[0])); i++) {
+    for (int i = 0; i < AUTO_BITRATE; i++) {
         int d = BITRATE_OPTIONS[i] - br;
         if (d < 0)
             d = -d;
@@ -111,6 +114,10 @@ static int ui_find_bitrate_idx(const AppConfig *cfg)
         }
     }
     return best;
+}
+static int ui_find_bitrate_idx(const AppConfig *cfg)
+{
+    return cfg && cfg->auto_bitrate ? AUTO_BITRATE : ui_manual_bitrate_idx(cfg);
 }
 static int ui_find_codec_idx(const AppConfig *cfg)
 {
@@ -177,7 +184,12 @@ static void ui_render_settings_screen(SDL_Renderer *r, const AppConfig *cfg, int
                            "Log level",  "Return"};
     char rate[32], bitrate[32];
     snprintf(rate, sizeof(rate), "%d fps", FPS_OPTIONS[fps]);
-    snprintf(bitrate, sizeof(bitrate), "%d Mbps", BITRATE_OPTIONS[br] / 1000);
+    if (br == AUTO_BITRATE) {
+        int next = quality_start(RES_OPTIONS[res].h, cfg->auto_next_kbps, cfg->auto_sample_time, time(NULL));
+        snprintf(bitrate, sizeof(bitrate), "Auto · %d Mbps", next / 1000);
+    } else {
+        snprintf(bitrate, sizeof(bitrate), "%d Mbps", BITRATE_OPTIONS[br] / 1000);
+    }
     const char *values[] = {RES_OPTIONS[res].label,
                             rate,
                             bitrate,
@@ -200,8 +212,12 @@ static void ui_render_settings_screen(SDL_Renderer *r, const AppConfig *cfg, int
             label(r, 1500, y + 6, 50, 38, LIME, "›");
         }
     }
-    label(r, 360, 973, 1300, 28, MUTED,
-          "↑ ↓   Choose a setting        ← →   Change        Back   Return");
+    const char *help = "↑ ↓   Choose a setting        ← →   Change        Back   Return";
+    if (focus == SET_BITRATE)
+        help = br == AUTO_BITRATE
+            ? "Live feedback • Target updates on reconnect • OK returns to manual"
+            : "OK   Use Auto        ← →   Choose a bitrate        Back   Return";
+    label(r, 360, 973, 1350, 28, MUTED, help);
 }
 
 static void keypad(SDL_Renderer *r, bool pin, int focus)
@@ -410,6 +426,11 @@ static bool ui_write_settings_json(const char *config_path, const AppConfig *cfg
     SET_INT("video_height", cfg->video_height);
     SET_INT("video_fps", cfg->video_fps);
     SET_INT("video_bitrate", cfg->video_bitrate);
+    SET_BOOL("auto_bitrate", cfg->auto_bitrate);
+    if (!cfg->auto_bitrate || !cfg->auto_sample_time) {
+        json_object_object_del(root, "auto_next_kbps");
+        json_object_object_del(root, "auto_sample_time");
+    }
     SET_BOOL("ps5", cfg->ps5);
     SET_BOOL("hw_decode", cfg->hw_decode);
     SET_BOOL("wakeup", cfg->wakeup);
@@ -489,10 +510,15 @@ static void ui_apply_settings_indices(AppConfig *cfg, int res_idx, int fps_idx, 
     if (log_idx < 0 || log_idx >= 6)
         log_idx = 2;
 
+    if (cfg->video_height != RES_OPTIONS[res_idx].h || cfg->auto_bitrate != (br_idx == AUTO_BITRATE)) {
+        cfg->auto_next_kbps = 0;
+        cfg->auto_sample_time = 0;
+    }
+    cfg->auto_bitrate = br_idx == AUTO_BITRATE;
     cfg->video_width = RES_OPTIONS[res_idx].w;
     cfg->video_height = RES_OPTIONS[res_idx].h;
     cfg->video_fps = FPS_OPTIONS[fps_idx];
-    cfg->video_bitrate = BITRATE_OPTIONS[br_idx];
+    if (!cfg->auto_bitrate) cfg->video_bitrate = BITRATE_OPTIONS[br_idx];
     ui_set_codec(cfg, CODEC_OPTIONS[codec_idx]);
     cfg->log_level = ui_log_level_from_string(LOG_LEVEL_STRS[log_idx]);
 }
@@ -551,8 +577,13 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg, const char *
                         fps_idx = (fps_idx + (fwd ? 1 : -1) + n) % n;
                         changed = true;
                     } else if (focus == SET_BITRATE) {
-                        n = (int)(sizeof(BITRATE_OPTIONS) / sizeof(BITRATE_OPTIONS[0]));
-                        br_idx = (br_idx + (fwd ? 1 : -1) + n) % n;
+                        if (ok(sym)) {
+                            if (ev.key.repeat) continue;
+                            br_idx = cfg->auto_bitrate ? ui_manual_bitrate_idx(cfg) : AUTO_BITRATE;
+                        } else {
+                            n = (int)SDL_arraysize(BITRATE_OPTIONS);
+                            br_idx = (br_idx + (fwd ? 1 : -1) + n) % n;
+                        }
                         changed = true;
                     } else if (focus == SET_CODEC) {
                         codec_idx = (codec_idx + (fwd ? 1 : -1) + 3) % 3;

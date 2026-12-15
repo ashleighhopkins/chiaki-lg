@@ -13,8 +13,11 @@ compile() {
 }
 if [[ -n "${CHIAKI_NG_CORE:-}" ]]; then
     python3 tools/build-psn-core.py --test
+    tests/compare-quality.sh
 fi
-compile tests/preview.c src/config.c src/config_import.c src/paint.c src/art.c src/session_store.c src/signin.c \
+compile tests/quality.c src/quality.c src/quality_transport.c -o "$out/quality-test"
+"$out/quality-test"
+compile tests/preview.c src/quality.c src/config.c src/config_import.c src/paint.c src/art.c src/session_store.c src/signin.c \
     third-party/vendor/qrcodegen.c -o "$out/preview"
 "$out/preview"
 for file in "$out/screens/"*.bmp; do

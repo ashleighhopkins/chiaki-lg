@@ -41,6 +41,7 @@
 #include "mic.h"
 #include "ui.h"
 #include "stats.h"
+#include "quality.h"
 #include "config_import.h"
 
 #define APP_DIR     "/media/developer/apps/usr/palm/applications/org.homebrew.chiaki"
@@ -1338,6 +1339,11 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
 
     // Reset per-session stats counters
     stats_reset(&g_stream_stats);
+    quality_begin(cfg->auto_bitrate, cfg->video_height, info->video_profile.bitrate, cfg->packet_loss_max);
+    bool stats_enabled = stats_overlay->enabled;
+    stats_overlay_init(stats_overlay);
+    stats_overlay->enabled = stats_enabled;
+    stats_overlay->automatic = cfg->auto_bitrate;
     stats_set_video_format(&g_stream_stats, cfg->video_width, cfg->video_height, cfg->video_fps,
                          info->video_profile.codec);
 
@@ -1580,7 +1586,8 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
 // with notice set to the reason the stream ended (empty if the user cancelled).
 
 static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext *input_ctx,
-                             StatsOverlay *stats_overlay, char *notice, size_t notice_size)
+                             StatsOverlay *stats_overlay, char *notice, size_t notice_size,
+                             const char *config_path)
 {
     notice[0] = '\0';
 
@@ -1650,7 +1657,9 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
     info.video_profile.width   = cfg->video_width;
     info.video_profile.height  = cfg->video_height;
     info.video_profile.max_fps = cfg->video_fps;
-    info.video_profile.bitrate = cfg->video_bitrate;
+    info.video_profile.bitrate = cfg->auto_bitrate
+        ? quality_start(cfg->video_height, cfg->auto_next_kbps, cfg->auto_sample_time, time(NULL))
+        : cfg->video_bitrate;
 
     info.video_profile.codec = requested_codec;
     info.packet_loss_max = cfg->packet_loss_max;
@@ -1681,9 +1690,20 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
                        lost ? "reconnect" : "connect", failures + 1, RECONNECT_MAX_ATTEMPTS);
 
         input_set_menu_keys(input_ctx, true);
+        app_log_always("[VIDEO] %s request %u kbps\n", cfg->auto_bitrate ? "Auto" : "Manual",
+                       info.video_profile.bitrate);
         SessionResult res = run_session(cfg, &info, chiaki_log, input_ctx, stats_overlay,
                                         title, lost ? title : "Starting stream",
                                         failures || lost ? detail : "Please wait");
+        if (cfg->auto_bitrate && res.connected) {
+            QualityReading q = quality_read();
+            if (q.samples) {
+                cfg->auto_next_kbps = q.next_kbps;
+                cfg->auto_sample_time = time(NULL);
+                info.video_profile.bitrate = q.next_kbps;
+                app_log_always("[VIDEO] Auto next request %d kbps after %u samples\n", q.next_kbps, q.samples);
+            }
+        }
         if (res.user != USER_NONE)
         {
             user = res.user;
@@ -1728,6 +1748,17 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
             break;
     }
 
+    if (cfg->auto_bitrate && cfg->auto_sample_time > 0) {
+        struct json_object *root = json_object_from_file(config_path);
+        if (root && json_object_get_boolean(json_object_object_get(root, "auto_bitrate")) &&
+            json_object_get_int(json_object_object_get(root, "video_height")) == cfg->video_height) {
+            json_object_object_add(root, "auto_next_kbps", json_object_new_int(cfg->auto_next_kbps));
+            json_object_object_add(root, "auto_sample_time", json_object_new_int64(cfg->auto_sample_time));
+            if (config_save(config_path, root))
+                app_log_always("[VIDEO] Could not save Auto estimate\n");
+        }
+        json_object_put(root);
+    }
     input_set_menu_keys(input_ctx, false);
     mic_free(g_mic);
     g_mic = NULL;
@@ -1960,7 +1991,7 @@ int main(int argc, char *argv[])
         }
 
         app_log_always("[APP] Profile %d of %d\n", cfg.profile + 1, cfg.profile_count);
-        if (run_stream(&cfg, &chiaki_log, input_ctx, &stats_overlay, notice, sizeof(notice)) == USER_EXIT)
+        if (run_stream(&cfg, &chiaki_log, input_ctx, &stats_overlay, notice, sizeof(notice), config_path) == USER_EXIT)
             break;
     }
 

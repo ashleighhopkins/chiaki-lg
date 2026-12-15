@@ -1,4 +1,5 @@
 #include "stats.h"
+#include "quality.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -145,14 +146,23 @@ void stats_overlay_update(StatsOverlay *o, const StreamStatsCounters *c, uint32_
     else
         snprintf(latency_line, sizeof(latency_line), "Latency: n/a\n");
 
+    char quality[130] = "";
+    if (o->automatic) {
+        QualityReading q = quality_read();
+        char loss[40] = "Measuring video loss";
+        if (q.samples) snprintf(loss, sizeof(loss), "Video loss: %u.%u%%",
+                                q.loss_per_mille / 10, q.loss_per_mille % 10);
+        snprintf(quality, sizeof(quality), "Auto: requested %d Mbps\n%s   Next: %d Mbps\n",
+                 q.requested_kbps / 1000, loss, q.next_kbps / 1000);
+    }
     snprintf(o->text, sizeof(o->text),
-        "Stream Stats (UP to toggle)\n"
+        "%s"
         "Video: %dx%d  %s\n"
         "Bitrate: %.2f Mbps  (V %.2f / A %.2f)\n"
         "FPS: %.1f\n"
         "%s"
         "Video feed errors: %llu\n",
-        vw, vh, codec_to_str(vcodec),
+        quality, vw, vh, codec_to_str(vcodec),
         o->mbps_total, o->mbps_video, o->mbps_audio,
         o->fps,
         latency_line,

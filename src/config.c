@@ -153,6 +153,9 @@ int config_load(AppConfig *cfg, const char *path)
     cfg->video_height     = json_get_int(root,  "video_height",     1080);
     cfg->video_fps        = json_get_int(root,  "video_fps",        60);
     cfg->video_bitrate    = json_get_int(root,  "video_bitrate",    15000);
+    cfg->auto_bitrate     = json_get_bool(root, "auto_bitrate", false);
+    cfg->auto_next_kbps   = json_get_int(root, "auto_next_kbps", 0);
+    cfg->auto_sample_time = json_object_get_int64(json_object_object_get(root, "auto_sample_time"));
     cfg->audio_volume     = json_get_int(root,  "audio_volume",     100);
     cfg->ps5              = json_get_bool(root, "ps5",              true);
     cfg->hw_decode        = json_get_bool(root, "hw_decode",        false);

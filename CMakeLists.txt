@@ -143,6 +143,8 @@ add_executable(chiaki-webos
     src/session_store.c
     third-party/vendor/qrcodegen.c
     src/stats.c
+    src/quality.c
+    src/quality_transport.c
 )
 
 # Embed rpath so the binary finds ss4s module .so files in lib/ next to itself
@@ -196,6 +198,9 @@ endif()
 
 target_link_options(chiaki-webos PRIVATE
     $<$<CONFIG:Release>:-s>
+    -Wl,--wrap=chiaki_video_receiver_av_packet
+    -Wl,--wrap=chiaki_audio_receiver_av_packet
+    -Wl,--wrap=chiaki_takion_send_congestion
     -Wl,--allow-multiple-definition
 )
 

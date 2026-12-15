@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 // One PSN user registered with the console.
 typedef struct {
@@ -22,6 +23,9 @@ typedef struct {
     int      video_height;
     int      video_fps;
     int      video_bitrate;
+    bool     auto_bitrate;
+    int      auto_next_kbps;
+    int64_t  auto_sample_time;
     bool     ps5;
     bool     hw_decode;
     char    *video_codec;       // "h265" (default), "h265_hdr" (PS5 HDR/HEVC), or "h264"
@@ -38,8 +42,7 @@ typedef struct {
     bool     dualsense_mic;     // with DualSense mode: the controller mic over Bluetooth (mic button unmutes)
     int      takion_version;    // Remote Play protocol: 0 = try 20, fall back to 12; 12/15/20 = pin
     int      hevc_rps_keep;     // H.265: max short-term refs kept per slice (0 = off)
-    double   packet_loss_max;   // highest packet loss reported to the console (0..1); it lowers
-                                // its bitrate on loss, so 0 would keep the bitrate fixed
+    double   packet_loss_max;   // highest packet loss share reported to the console
     char    *ss4s_module;
     int      log_level;         // ChiakiLogLevel bitmask (chiaki/log.h)
     // PSN cloud wakeup — needed when PS5 ignores local UDP wakeup (port 987).
