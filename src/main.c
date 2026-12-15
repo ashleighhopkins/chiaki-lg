@@ -1315,6 +1315,7 @@ int main(int argc, char *argv[])
     info.video_profile.bitrate = cfg.video_bitrate;
 
     info.video_profile.codec = requested_codec;
+    info.packet_loss_max = cfg.packet_loss_max;
     info.takion_version = (uint8_t)cfg.takion_version;
 
     // DualSense mode only with a DualSense whose output reports work: the PS5 then sends

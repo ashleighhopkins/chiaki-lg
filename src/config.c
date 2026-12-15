@@ -21,6 +21,13 @@ static int json_get_int(struct json_object *obj, const char *key, int def)
     return json_object_get_int(val);
 }
 
+static double json_get_double(struct json_object *obj, const char *key, double def)
+{
+    struct json_object *val;
+    if (!json_object_object_get_ex(obj, key, &val)) return def;
+    return json_object_get_double(val);
+}
+
 static bool json_get_bool(struct json_object *obj, const char *key, bool def)
 {
     struct json_object *val;
@@ -114,6 +121,9 @@ int config_load(AppConfig *cfg, const char *path)
     if (cfg->takion_version != 12 && cfg->takion_version != 15 && cfg->takion_version != 20)
         cfg->takion_version = 0;
     cfg->hevc_rps_keep    = json_get_int(root,  "hevc_rps_keep",    4);
+    cfg->packet_loss_max  = json_get_double(root, "packet_loss_max", 0.05);
+    if (!(cfg->packet_loss_max >= 0.0 && cfg->packet_loss_max <= 1.0))
+        cfg->packet_loss_max = 0.05;
     if (cfg->hevc_rps_keep < 0)  cfg->hevc_rps_keep = 0;
     if (cfg->hevc_rps_keep > 16) cfg->hevc_rps_keep = 16;
 
