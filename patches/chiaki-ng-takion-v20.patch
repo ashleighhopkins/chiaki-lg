@@ -78,10 +78,18 @@ index be663845..c63f6c4f 100644
  /**
   * @param pointer_id identifier for the touch from 0 to 127
 diff --git a/lib/include/chiaki/session.h b/lib/include/chiaki/session.h
-index fcf4c850..7eb8b304 100644
+index fcf4c850..074fd3eb 100644
 --- a/lib/include/chiaki/session.h
 +++ b/lib/include/chiaki/session.h
-@@ -89,6 +89,13 @@ typedef struct chiaki_connect_info_t
+@@ -29,6 +29,7 @@ extern "C" {
+ #define CHIAKI_RP_APPLICATION_REASON_IN_USE				0x80108b10
+ #define CHIAKI_RP_APPLICATION_REASON_CRASH				0x80108b15
+ #define CHIAKI_RP_APPLICATION_REASON_RP_VERSION			0x80108b11
++#define CHIAKI_RP_APPLICATION_REASON_RP_DISABLED		0x80108b12
+ #define CHIAKI_RP_APPLICATION_REASON_UNKNOWN			0x80108bff
+ 
+ CHIAKI_EXPORT const char *chiaki_rp_application_reason_string(uint32_t reason);
+@@ -89,6 +90,13 @@ typedef struct chiaki_connect_info_t
  	uint8_t psn_account_id[CHIAKI_PSN_ACCOUNT_ID_SIZE];
  	double packet_loss_max;
  	bool enable_idr_on_fec_failure;
@@ -95,7 +103,7 @@ index fcf4c850..7eb8b304 100644
  } ChiakiConnectInfo;
  
  
-@@ -201,6 +208,17 @@ typedef bool (*ChiakiVideoSampleCallback)(uint8_t *buf, size_t buf_size, int32_t
+@@ -201,6 +209,17 @@ typedef bool (*ChiakiVideoSampleCallback)(uint8_t *buf, size_t buf_size, int32_t
  
  
  
@@ -113,7 +121,7 @@ index fcf4c850..7eb8b304 100644
  typedef struct chiaki_session_t
  {
  	struct
-@@ -219,6 +237,7 @@ typedef struct chiaki_session_t
+@@ -219,6 +238,7 @@ typedef struct chiaki_session_t
  		bool enable_dualsense;
  		uint8_t psn_account_id[CHIAKI_PSN_ACCOUNT_ID_SIZE];
  		bool enable_idr_on_fec_failure;
@@ -121,7 +129,7 @@ index fcf4c850..7eb8b304 100644
  	} connect_info;
  
  	ChiakiTarget target;
-@@ -232,6 +251,7 @@ typedef struct chiaki_session_t
+@@ -232,6 +252,7 @@ typedef struct chiaki_session_t
  	uint64_t rtt_us;
  	bool dontfrag;
  	ChiakiECDH ecdh;
@@ -129,7 +137,7 @@ index fcf4c850..7eb8b304 100644
  
  	ChiakiQuitReason quit_reason;
  	char *quit_reason_str; // additional reason string from remote
-@@ -242,6 +262,7 @@ typedef struct chiaki_session_t
+@@ -242,6 +263,7 @@ typedef struct chiaki_session_t
  	void *video_sample_cb_user;
  	ChiakiAudioSink audio_sink;
  	ChiakiAudioSink haptics_sink;
@@ -137,7 +145,7 @@ index fcf4c850..7eb8b304 100644
  	ChiakiCtrlDisplaySink display_sink;
  
  	ChiakiThread session_thread;
-@@ -288,6 +309,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_keyboard_reject(ChiakiSession *sess
+@@ -288,6 +310,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_keyboard_reject(ChiakiSession *sess
  CHIAKI_EXPORT ChiakiErrorCode chiaki_session_keyboard_accept(ChiakiSession *session);
  CHIAKI_EXPORT ChiakiErrorCode chiaki_session_go_home(ChiakiSession *session);
  
@@ -149,7 +157,7 @@ index fcf4c850..7eb8b304 100644
  static inline void chiaki_session_set_event_cb(ChiakiSession *session, ChiakiEventCallback cb, void *user)
  {
  	session->event_cb = cb;
-@@ -316,6 +342,16 @@ static inline void chiaki_session_set_haptics_sink(ChiakiSession *session, Chiak
+@@ -316,6 +343,16 @@ static inline void chiaki_session_set_haptics_sink(ChiakiSession *session, Chiak
  	session->haptics_sink = *sink;
  }
  
@@ -167,7 +175,7 @@ index fcf4c850..7eb8b304 100644
   * @param sink contents are copied
   */
 diff --git a/lib/include/chiaki/streamconnection.h b/lib/include/chiaki/streamconnection.h
-index 56ec7b61..58fa6ec3 100644
+index 56ec7b61..24cef310 100644
 --- a/lib/include/chiaki/streamconnection.h
 +++ b/lib/include/chiaki/streamconnection.h
 @@ -42,10 +42,12 @@ typedef struct chiaki_stream_connection_t
@@ -183,9 +191,19 @@ index 56ec7b61..58fa6ec3 100644
  	ChiakiDualSenseEffectIntensity haptic_intensity;
  	ChiakiDualSenseEffectIntensity trigger_intensity;
  	ChiakiFeedbackSender feedback_sender;
-@@ -78,6 +80,15 @@ typedef struct chiaki_stream_connection_t
+@@ -77,7 +79,25 @@ typedef struct chiaki_stream_connection_t
+ 	bool remote_disconnected;
  	char *remote_disconnect_reason;
  
++	/**
++	 * set when Takion stops after the handshake, e.g. on a socket error
++	 */
++	bool takion_disconnected;
++	/**
++	 * set when Takion delivers a packet, cleared by each heartbeat tick
++	 */
++	bool takion_received;
++
  	double measured_bitrate;
 +
 +	/**
@@ -200,7 +218,7 @@ index 56ec7b61..58fa6ec3 100644
  
  CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnection *stream_connection, ChiakiSession *session, double packet_loss_max);
 diff --git a/lib/include/chiaki/takion.h b/lib/include/chiaki/takion.h
-index 5f2f1ab2..eb9e810c 100644
+index 5f2f1ab2..3d5f02a0 100644
 --- a/lib/include/chiaki/takion.h
 +++ b/lib/include/chiaki/takion.h
 @@ -45,6 +45,14 @@ typedef struct chiaki_takion_av_packet_t
@@ -218,17 +236,23 @@ index 5f2f1ab2..eb9e810c 100644
  
  	uint64_t key_pos;
  
-@@ -177,6 +185,9 @@ typedef struct chiaki_takion_t
+@@ -177,6 +185,15 @@ typedef struct chiaki_takion_t
  	ChiakiKeyState key_state;
  
  	bool enable_dualsense;
 +
 +	uint32_t ext_counter_local;
 +	uint64_t ext_epoch_us;
++
++	/**
++	 * sends failed since the last successful one; only drives logging, so it is
++	 * updated without a lock
++	 */
++	unsigned int send_failures;
  } ChiakiTakion;
  
  
-@@ -194,6 +205,8 @@ static inline void chiaki_takion_set_crypt(ChiakiTakion *takion, ChiakiGKCrypt *
+@@ -194,6 +211,8 @@ static inline void chiaki_takion_set_crypt(ChiakiTakion *takion, ChiakiGKCrypt *
  
  CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_packet_mac(ChiakiGKCrypt *crypt, uint8_t *buf, size_t buf_size, uint64_t key_pos, uint8_t *mac_out, uint8_t *mac_old_out);
  
@@ -237,7 +261,7 @@ index 5f2f1ab2..eb9e810c 100644
  /**
   * Get a new key pos and advance by data_size.
   *
-@@ -245,7 +258,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion
+@@ -245,7 +264,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion
  /**
   * Thread-safe while Takion is running.
   */
@@ -246,7 +270,7 @@ index 5f2f1ab2..eb9e810c 100644
  
  #define CHIAKI_TAKION_V9_AV_HEADER_SIZE_VIDEO 0x17
  #define CHIAKI_TAKION_V9_AV_HEADER_SIZE_AUDIO 0x12
-@@ -257,6 +270,36 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v9_av_packet_parse(ChiakiTakionAVPac
+@@ -257,6 +276,36 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v9_av_packet_parse(ChiakiTakionAVPac
  
  CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v12_av_packet_parse(ChiakiTakionAVPacket *packet, ChiakiKeyState *key_state, uint8_t *buf, size_t buf_size);
  
@@ -707,7 +731,7 @@ index cafffff5..0d9cd80a 100644
  		{
  			chiaki_feedback_history_buffer_push(&feedback_sender->history_buf, &event);
 diff --git a/lib/src/session.c b/lib/src/session.c
-index ac8eb6a0..dc401daf 100644
+index ac8eb6a0..4b6a2264 100644
 --- a/lib/src/session.c
 +++ b/lib/src/session.c
 @@ -3,6 +3,7 @@
@@ -718,7 +742,16 @@ index ac8eb6a0..dc401daf 100644
  #include <chiaki/http.h>
  #include <chiaki/base64.h>
  #include <chiaki/random.h>
-@@ -174,6 +175,9 @@ CHIAKI_EXPORT const char *chiaki_quit_reason_string(ChiakiQuitReason reason)
+@@ -50,6 +51,8 @@ const char *chiaki_rp_application_reason_string(uint32_t reason)
+ 			return "Remote Play on Console crashed";
+ 		case CHIAKI_RP_APPLICATION_REASON_RP_VERSION:
+ 			return "RP-Version mismatch";
++		case CHIAKI_RP_APPLICATION_REASON_RP_DISABLED:
++			return "Remote Play is not enabled for this user on the PS5";
+ 		default:
+ 			return "unknown";
+ 	}
+@@ -174,6 +177,9 @@ CHIAKI_EXPORT const char *chiaki_quit_reason_string(ChiakiQuitReason reason)
  CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, ChiakiConnectInfo *connect_info,
  	ChiakiLog *log)
  {
@@ -728,7 +761,7 @@ index ac8eb6a0..dc401daf 100644
  	memset(session, 0, sizeof(ChiakiSession));
  
  	session->log = log;
-@@ -249,6 +253,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
+@@ -249,6 +255,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
  	chiaki_controller_state_set_idle(&session->controller_state);
  
  	session->connect_info.ps5 = connect_info->ps5;
@@ -736,7 +769,7 @@ index ac8eb6a0..dc401daf 100644
  	const uint8_t did_prefix[] = { 0x00, 0x18, 0x00, 0x00, 0x00, 0x07, 0x00, 0x40, 0x00, 0x80 };
  	const uint8_t did_suffix[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
  	memcpy(session->connect_info.did, did_prefix, sizeof(did_prefix));
-@@ -665,13 +670,6 @@ ctrl_failed:
+@@ -665,13 +672,6 @@ ctrl_failed:
  		QUIT(quit_ctrl);
  	}
  
@@ -750,7 +783,15 @@ index ac8eb6a0..dc401daf 100644
  	chiaki_mutex_unlock(&session->state_mutex);
  	err = chiaki_stream_connection_run(&session->stream_connection, data_sock);
  	chiaki_mutex_lock(&session->state_mutex);
-@@ -696,7 +694,6 @@ ctrl_failed:
+@@ -682,6 +682,7 @@ ctrl_failed:
+ 			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN;
+ 		else
+ 			session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_DISCONNECTED;
++		free(session->quit_reason_str);
+ 		session->quit_reason_str = strdup(session->stream_connection.remote_disconnect_reason);
+ 	}
+ 	else if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_CANCELED)
+@@ -696,7 +697,6 @@ ctrl_failed:
  	}
  
  	chiaki_mutex_unlock(&session->state_mutex);
@@ -758,7 +799,16 @@ index ac8eb6a0..dc401daf 100644
  
  quit_ctrl:
  	chiaki_ctrl_stop(&session->ctrl);
-@@ -1169,4 +1166,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_go_home(ChiakiSession *session)
+@@ -1052,6 +1052,8 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
+ 	else
+ 	{
+ 		CHIAKI_LOGE(session->log, "Reported Application Reason: %#x (%s)", (unsigned int)response.error_code, chiaki_rp_application_reason_string(response.error_code));
++		free(session->quit_reason_str);
++		session->quit_reason_str = strdup(chiaki_rp_application_reason_string(response.error_code));
+ 		switch(response.error_code)
+ 		{
+ 			case CHIAKI_RP_APPLICATION_REASON_IN_USE:
+@@ -1169,4 +1171,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_go_home(ChiakiSession *session)
  	ChiakiErrorCode err;
  	err = ctrl_message_go_home(&session->ctrl);
  	return err;
@@ -771,7 +821,7 @@ index ac8eb6a0..dc401daf 100644
 +	return session->takion_version;
 +}
 diff --git a/lib/src/streamconnection.c b/lib/src/streamconnection.c
-index 3853b0fc..89449a0f 100644
+index 3853b0fc..c376bac4 100644
 --- a/lib/src/streamconnection.c
 +++ b/lib/src/streamconnection.c
 @@ -8,6 +8,7 @@
@@ -810,8 +860,22 @@ index 3853b0fc..89449a0f 100644
  
  	err = chiaki_mutex_init(&stream_connection->feedback_sender_mutex, false);
  	if(err != CHIAKI_ERR_SUCCESS)
-@@ -142,7 +150,7 @@ static bool state_finished_cond_check(void *user)
- 	return stream_connection->state_finished || stream_connection->should_stop || stream_connection->remote_disconnected;
+@@ -104,6 +112,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
+ 	stream_connection->should_stop = false;
+ 	stream_connection->remote_disconnected = false;
+ 	stream_connection->remote_disconnect_reason = NULL;
++	stream_connection->takion_disconnected = false;
++	stream_connection->takion_received = false;
+ 
+ 	return CHIAKI_ERR_SUCCESS;
+ 
+@@ -139,10 +149,11 @@ CHIAKI_EXPORT void chiaki_stream_connection_fini(ChiakiStreamConnection *stream_
+ static bool state_finished_cond_check(void *user)
+ {
+ 	ChiakiStreamConnection *stream_connection = user;
+-	return stream_connection->state_finished || stream_connection->should_stop || stream_connection->remote_disconnected;
++	return stream_connection->state_finished || stream_connection->should_stop || stream_connection->remote_disconnected
++		|| stream_connection->takion_disconnected;
  }
  
 -CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnection *stream_connection, chiaki_socket_t *socket)
@@ -819,7 +883,7 @@ index 3853b0fc..89449a0f 100644
  {
  	ChiakiSession *session = stream_connection->session;
  	ChiakiErrorCode err;
-@@ -150,7 +158,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -150,7 +161,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  	ChiakiTakionConnectInfo takion_info;
  	takion_info.log = stream_connection->log;
  	takion_info.disable_audio_video = stream_connection->session->connect_info.disable_audio_video;
@@ -828,7 +892,7 @@ index 3853b0fc..89449a0f 100644
  	if(!socket)
  	{
  		takion_info.sa_len = session->connect_info.host_addrinfo_selected->ai_addrlen;
-@@ -165,7 +173,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -165,7 +176,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  
  	takion_info.enable_crypt = true;
  	takion_info.enable_dualsense = session->connect_info.enable_dualsense;
@@ -837,7 +901,7 @@ index 3853b0fc..89449a0f 100644
  
  	takion_info.cb = stream_connection_takion_cb;
  	takion_info.cb_user = stream_connection;
-@@ -207,6 +215,17 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -207,9 +218,22 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  		goto err_haptics_receiver;
  	}
  
@@ -855,7 +919,12 @@ index 3853b0fc..89449a0f 100644
  	stream_connection->state = STATE_TAKION_CONNECT;
  	stream_connection->state_finished = false;
  	stream_connection->state_failed = false;
-@@ -218,6 +237,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
++	stream_connection->takion_disconnected = false;
++	stream_connection->takion_received = false;
+ 	err = chiaki_takion_connect(&stream_connection->takion, &takion_info, socket);
+ 
+ 	if(err != CHIAKI_ERR_SUCCESS)
+@@ -218,6 +242,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  		chiaki_mutex_unlock(&stream_connection->state_mutex);
  		goto err_video_receiver;
  	}
@@ -863,7 +932,7 @@ index 3853b0fc..89449a0f 100644
  
  	err = chiaki_congestion_control_start(&stream_connection->congestion_control, &stream_connection->takion, &stream_connection->packet_stats, stream_connection->packet_loss_max);
  	if(err != CHIAKI_ERR_SUCCESS)
-@@ -235,7 +255,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -235,7 +260,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  		goto err_congestion_control;
  	}
  
@@ -872,7 +941,7 @@ index 3853b0fc..89449a0f 100644
  
  	stream_connection->state = STATE_EXPECT_BANG;
  	stream_connection->state_finished = false;
-@@ -286,6 +306,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -286,6 +311,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  	}
  
  	CHIAKI_LOGI(session->log, "StreamConnection successfully received streaminfo");
@@ -880,7 +949,27 @@ index 3853b0fc..89449a0f 100644
  
  	err = chiaki_mutex_lock(&stream_connection->feedback_sender_mutex);
  	assert(err == CHIAKI_ERR_SUCCESS);
-@@ -322,6 +343,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -311,17 +337,32 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+ 	err = chiaki_mutex_lock(&stream_connection->state_mutex);
+ 	assert(err == CHIAKI_ERR_SUCCESS);
+ 
++	uint64_t silent_ms = 0;
+ 	while(true)
+ 	{
+ 		err = chiaki_cond_timedwait_pred(&stream_connection->state_cond, &stream_connection->state_mutex, HEARTBEAT_INTERVAL_MS, state_finished_cond_check, stream_connection);
+ 		if(err != CHIAKI_ERR_TIMEOUT)
+ 			break;
+ 
++		silent_ms = stream_connection->takion_received ? 0 : silent_ms + HEARTBEAT_INTERVAL_MS;
++		stream_connection->takion_received = false;
++		if(silent_ms >= EXPECT_TIMEOUT_MS)
++		{
++			CHIAKI_LOGE(stream_connection->log, "StreamConnection received nothing for %llu ms, connection lost", (unsigned long long)silent_ms);
++			break;
++		}
++
+ 		err = stream_connection_send_heartbeat(stream_connection);
+ 		if(err != CHIAKI_ERR_SUCCESS)
  			CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to send heartbeat");
  		else
  			CHIAKI_LOGV(stream_connection->log, "StreamConnection sent heartbeat");
@@ -893,7 +982,18 @@ index 3853b0fc..89449a0f 100644
  	}
  
  	err = chiaki_mutex_lock(&stream_connection->feedback_sender_mutex);
-@@ -363,6 +390,11 @@ close_takion:
+@@ -330,7 +371,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+ 	chiaki_feedback_sender_fini(&stream_connection->feedback_sender);
+ 	chiaki_mutex_unlock(&stream_connection->feedback_sender_mutex);
+ 
+-	err = CHIAKI_ERR_SUCCESS;
++	if(stream_connection->takion_disconnected)
++		CHIAKI_LOGE(stream_connection->log, "StreamConnection lost Takion");
++	err = stream_connection->takion_disconnected || silent_ms >= EXPECT_TIMEOUT_MS ? CHIAKI_ERR_NETWORK : CHIAKI_ERR_SUCCESS;
+ 
+ disconnect:
+ 	CHIAKI_LOGI(session->log, "StreamConnection is disconnecting");
+@@ -363,6 +406,11 @@ close_takion:
  
  err_video_receiver:
  	chiaki_mutex_lock(&stream_connection->state_mutex);
@@ -905,7 +1005,7 @@ index 3853b0fc..89449a0f 100644
  	chiaki_video_receiver_free(stream_connection->video_receiver);
  	stream_connection->video_receiver = NULL;
  	chiaki_mutex_unlock(&stream_connection->state_mutex);
-@@ -383,6 +415,59 @@ err_audio_receiver:
+@@ -383,6 +431,59 @@ err_audio_receiver:
  	return err;
  }
  
@@ -965,7 +1065,31 @@ index 3853b0fc..89449a0f 100644
  CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_stop(ChiakiStreamConnection *stream_connection)
  {
  	ChiakiErrorCode err = chiaki_mutex_lock(&stream_connection->state_mutex);
-@@ -526,74 +611,62 @@ static void stream_connection_takion_data_pad_info(ChiakiStreamConnection *strea
+@@ -408,8 +509,23 @@ static void stream_connection_takion_cb(ChiakiTakionEvent *event, void *user)
+ 				stream_connection->state_failed = event->type == CHIAKI_TAKION_EVENT_TYPE_DISCONNECT;
+ 				chiaki_cond_signal(&stream_connection->state_cond);
+ 			}
++			else if(event->type == CHIAKI_TAKION_EVENT_TYPE_DISCONNECT)
++			{
++				stream_connection->takion_disconnected = true;
++				chiaki_cond_signal(&stream_connection->state_cond);
++			}
+ 			chiaki_mutex_unlock(&stream_connection->state_mutex);
++			return;
++		default:
+ 			break;
++	}
++
++	chiaki_mutex_lock(&stream_connection->state_mutex);
++	stream_connection->takion_received = true;
++	chiaki_mutex_unlock(&stream_connection->state_mutex);
++
++	switch(event->type)
++	{
+ 		case CHIAKI_TAKION_EVENT_TYPE_DATA:
+ 			stream_connection_takion_data(stream_connection, event->data.data_type, event->data.buf, event->data.buf_size);
+ 			break;
+@@ -526,74 +642,62 @@ static void stream_connection_takion_data_pad_info(ChiakiStreamConnection *strea
  	CHIAKI_LOGV(stream_connection->log, "Pad info packet: ");
  	chiaki_log_hexdump(stream_connection->log, CHIAKI_LOG_VERBOSE, buf, buf_size);
  
@@ -1093,7 +1217,7 @@ index 3853b0fc..89449a0f 100644
  	}
  	if(motion_reset)
  	{
-@@ -721,13 +794,18 @@ static ChiakiErrorCode stream_connection_init_crypt(ChiakiStreamConnection *stre
+@@ -721,13 +825,18 @@ static ChiakiErrorCode stream_connection_init_crypt(ChiakiStreamConnection *stre
  {
  	ChiakiSession *session = stream_connection->session;
  
@@ -1114,7 +1238,7 @@ index 3853b0fc..89449a0f 100644
  	if(!stream_connection->gkcrypt_remote)
  	{
  		CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to initialize remote GKCrypt with index 3");
-@@ -735,6 +813,7 @@ static ChiakiErrorCode stream_connection_init_crypt(ChiakiStreamConnection *stre
+@@ -735,6 +844,7 @@ static ChiakiErrorCode stream_connection_init_crypt(ChiakiStreamConnection *stre
  		stream_connection->gkcrypt_local = NULL;
  		return CHIAKI_ERR_UNKNOWN;
  	}
@@ -1122,7 +1246,7 @@ index 3853b0fc..89449a0f 100644
  
  	chiaki_takion_set_crypt(&stream_connection->takion, stream_connection->gkcrypt_local, stream_connection->gkcrypt_remote);
  
-@@ -743,7 +822,7 @@ static ChiakiErrorCode stream_connection_init_crypt(ChiakiStreamConnection *stre
+@@ -743,7 +853,7 @@ static ChiakiErrorCode stream_connection_init_crypt(ChiakiStreamConnection *stre
  
  static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *stream_connection, uint8_t *buf, size_t buf_size)
  {
@@ -1131,7 +1255,7 @@ index 3853b0fc..89449a0f 100644
  	ChiakiPBDecodeBuf ecdh_pub_key_buf = { sizeof(ecdh_pub_key), 0, (uint8_t *)ecdh_pub_key };
  	char ecdh_sig[32];
  	ChiakiPBDecodeBuf ecdh_sig_buf = { sizeof(ecdh_sig), 0, (uint8_t *)ecdh_sig };
-@@ -814,8 +893,14 @@ static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *st
+@@ -814,8 +924,14 @@ static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *st
  		goto error;
  	}
  
@@ -1147,7 +1271,7 @@ index 3853b0fc..89449a0f 100644
  	if(!stream_connection->ecdh_secret)
  	{
  		CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to alloc ECDH secret memory");
-@@ -843,6 +928,10 @@ static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *st
+@@ -843,6 +959,10 @@ static void stream_connection_takion_data_expect_bang(ChiakiStreamConnection *st
  		goto error;
  	}
  
@@ -1158,7 +1282,7 @@ index 3853b0fc..89449a0f 100644
  	// stream_connection->state_mutex is expected to be locked by the caller of this function
  	stream_connection->state_finished = true;
  	chiaki_cond_signal(&stream_connection->state_cond);
-@@ -972,6 +1061,8 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
+@@ -972,6 +1092,8 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
  		goto error;
  	}
  
@@ -1167,7 +1291,7 @@ index 3853b0fc..89449a0f 100644
  	// stream_connection->state_mutex is expected to be locked by the caller of this function
  	stream_connection->state_finished = true;
  	chiaki_cond_signal(&stream_connection->state_cond);
-@@ -1040,7 +1131,7 @@ static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream
+@@ -1040,7 +1162,7 @@ static ChiakiErrorCode stream_connection_send_big(ChiakiStreamConnection *stream
  		return err;
  	}
  
@@ -1176,7 +1300,7 @@ index 3853b0fc..89449a0f 100644
  	ChiakiPBBuf ecdh_pub_key_buf = { sizeof(ecdh_pub_key), ecdh_pub_key };
  	uint8_t ecdh_sig[32];
  	ChiakiPBBuf ecdh_sig_buf = { sizeof(ecdh_sig), ecdh_sig };
-@@ -1235,6 +1326,16 @@ static void stream_connection_takion_av(ChiakiStreamConnection *stream_connectio
+@@ -1235,6 +1357,16 @@ static void stream_connection_takion_av(ChiakiStreamConnection *stream_connectio
  
  	if(packet->is_video)
  		chiaki_video_receiver_av_packet(stream_connection->video_receiver, packet);
@@ -1193,7 +1317,7 @@ index 3853b0fc..89449a0f 100644
  	else if(packet->is_haptics)
  	    chiaki_audio_receiver_av_packet(stream_connection->haptics_receiver, packet);
  	else
-@@ -1259,6 +1360,49 @@ static ChiakiErrorCode stream_connection_send_heartbeat(ChiakiStreamConnection *
+@@ -1259,6 +1391,49 @@ static ChiakiErrorCode stream_connection_send_heartbeat(ChiakiStreamConnection *
  	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 1, buf, stream.bytes_written, NULL);
  }
  
@@ -1244,7 +1368,7 @@ index 3853b0fc..89449a0f 100644
  {
  	tkproto_TakionMessage msg = { 0 };
 diff --git a/lib/src/takion.c b/lib/src/takion.c
-index e344fd10..ca2f7850 100644
+index e344fd10..a4bcb684 100644
 --- a/lib/src/takion.c
 +++ b/lib/src/takion.c
 @@ -180,6 +180,99 @@ static ChiakiErrorCode takion_recv_message_cookie_ack(ChiakiTakion *takion);
@@ -1375,7 +1499,33 @@ index e344fd10..ca2f7850 100644
  
  	takion->gkcrypt_local = NULL;
  	ret = chiaki_mutex_init(&takion->gkcrypt_local_mutex, true);
-@@ -504,6 +590,7 @@ static ChiakiErrorCode chiaki_takion_packet_read_key_pos(ChiakiTakion *takion, u
+@@ -214,6 +300,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
+ 	takion->cb = info->cb;
+ 	takion->cb_user = info->cb_user;
+ 	takion->a_rwnd = TAKION_A_RWND;
++	takion->send_failures = 0;
+ 
+ 	takion->tag_local = chiaki_random_32(); // 0x4823
+ 	takion->seq_num_local = takion->tag_local;
+@@ -488,9 +575,16 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_raw(ChiakiTakion *takion, const
+ 	int r = send(takion->sock, buf, buf_size, 0);
+ 	if(r < 0)
+ 	{
+-		CHIAKI_LOGE(takion->log, "Takion failed to send raw: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
++		// Log the first failure only: while the network is down every packet fails.
++		if(!takion->send_failures++)
++			CHIAKI_LOGE(takion->log, "Takion failed to send raw: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
+ 		return CHIAKI_ERR_NETWORK;
+ 	}
++	if(takion->send_failures)
++	{
++		CHIAKI_LOGW(takion->log, "Takion sending again after %u failed sends", takion->send_failures);
++		takion->send_failures = 0;
++	}
+ 	return CHIAKI_ERR_SUCCESS;
+ }
+ 
+@@ -504,6 +598,7 @@ static ChiakiErrorCode chiaki_takion_packet_read_key_pos(ChiakiTakion *takion, u
  	if(key_pos_offset < 0)
  		return CHIAKI_ERR_INVALID_DATA;
  
@@ -1383,7 +1533,7 @@ index e344fd10..ca2f7850 100644
  	if(buf_size < key_pos_offset + sizeof(uint32_t))
  		return CHIAKI_ERR_BUF_TOO_SMALL;
  
-@@ -514,6 +601,11 @@ static ChiakiErrorCode chiaki_takion_packet_read_key_pos(ChiakiTakion *takion, u
+@@ -514,6 +609,11 @@ static ChiakiErrorCode chiaki_takion_packet_read_key_pos(ChiakiTakion *takion, u
  }
  
  CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_packet_mac(ChiakiGKCrypt *crypt, uint8_t *buf, size_t buf_size, uint64_t key_pos, uint8_t *mac_out, uint8_t *mac_old_out)
@@ -1395,7 +1545,7 @@ index e344fd10..ca2f7850 100644
  {
  	if(buf_size < 1)
  		return CHIAKI_ERR_BUF_TOO_SMALL;
-@@ -523,6 +615,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_packet_mac(ChiakiGKCrypt *crypt, uin
+@@ -523,6 +623,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_packet_mac(ChiakiGKCrypt *crypt, uin
  	int key_pos_offset = takion_packet_type_key_pos_offset(base_type);
  	if(mac_offset < 0 || key_pos_offset < 0)
  		return CHIAKI_ERR_INVALID_DATA;
@@ -1405,7 +1555,7 @@ index e344fd10..ca2f7850 100644
  
  	if(buf_size < mac_offset + CHIAKI_GKCRYPT_GMAC_SIZE || buf_size < key_pos_offset + sizeof(uint32_t))
  		return CHIAKI_ERR_BUF_TOO_SMALL;
-@@ -559,7 +654,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send(ChiakiTakion *takion, uint8_t *
+@@ -559,7 +662,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send(ChiakiTakion *takion, uint8_t *
  	if(err != CHIAKI_ERR_SUCCESS)
  		return err;
  	uint8_t mac[CHIAKI_GKCRYPT_GMAC_SIZE];
@@ -1414,7 +1564,7 @@ index e344fd10..ca2f7850 100644
  	chiaki_mutex_unlock(&takion->gkcrypt_local_mutex);
  	if(err != CHIAKI_ERR_SUCCESS)
  		return err;
-@@ -703,16 +798,19 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_congestion(ChiakiTakion *takion
+@@ -703,16 +806,19 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_congestion(ChiakiTakion *takion
  	if(err != CHIAKI_ERR_SUCCESS)
  		return err;
  
@@ -1440,7 +1590,7 @@ index e344fd10..ca2f7850 100644
  
  	ChiakiErrorCode err = chiaki_mutex_lock(&takion->gkcrypt_local_mutex);
  	if(err != CHIAKI_ERR_SUCCESS)
-@@ -723,13 +821,13 @@ static ChiakiErrorCode takion_send_feedback_packet(ChiakiTakion *takion, uint8_t
+@@ -723,13 +829,13 @@ static ChiakiErrorCode takion_send_feedback_packet(ChiakiTakion *takion, uint8_t
  	if(err != CHIAKI_ERR_SUCCESS)
  		goto beach;
  
@@ -1457,7 +1607,7 @@ index e344fd10..ca2f7850 100644
  	if(err != CHIAKI_ERR_SUCCESS)
  		goto beach;
  
-@@ -742,24 +840,24 @@ beach:
+@@ -742,24 +848,24 @@ beach:
  
  CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_state(ChiakiTakion *takion, ChiakiSeqNum16 seq_num, ChiakiFeedbackState *feedback_state)
  {
@@ -1493,7 +1643,7 @@ index e344fd10..ca2f7850 100644
  }
  
  CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion, uint8_t *buf, size_t buf_size, bool ps5)
-@@ -767,23 +865,45 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion
+@@ -767,23 +873,45 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion
  	uint8_t ps5_packet = 0;
  	if(ps5)
  		ps5_packet = 1;
@@ -1543,7 +1693,7 @@ index e344fd10..ca2f7850 100644
  
  	if(err != CHIAKI_ERR_SUCCESS)
  		goto beach;
-@@ -791,22 +911,26 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion
+@@ -791,22 +919,26 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_mic_packet(ChiakiTakion *takion
  	chiaki_takion_send_raw(takion, buf, buf_size);
  beach:
  	chiaki_mutex_unlock(&takion->gkcrypt_local_mutex);
@@ -1579,7 +1729,7 @@ index e344fd10..ca2f7850 100644
  	free(buf);
  	return err;
  }
-@@ -1063,7 +1187,7 @@ static ChiakiErrorCode takion_handle_packet_mac(ChiakiTakion *takion, uint8_t ba
+@@ -1063,7 +1195,7 @@ static ChiakiErrorCode takion_handle_packet_mac(ChiakiTakion *takion, uint8_t ba
  		CHIAKI_LOGE(takion->log, "Takion failed to pull key_pos out of received packet");
  		return err;
  	}
@@ -1588,7 +1738,7 @@ index e344fd10..ca2f7850 100644
  	if(err != CHIAKI_ERR_SUCCESS)
  	{
  		CHIAKI_LOGE(takion->log, "Takion failed to calculate mac for received packet");
-@@ -1117,6 +1241,12 @@ static void takion_handle_packet(ChiakiTakion *takion, uint8_t *buf, size_t buf_
+@@ -1117,6 +1249,12 @@ static void takion_handle_packet(ChiakiTakion *takion, uint8_t *buf, size_t buf_
  	assert(buf_size > 0);
  	uint8_t base_type = (uint8_t)(buf[0] & TAKION_PACKET_BASE_TYPE_MASK);
  
@@ -1601,7 +1751,7 @@ index e344fd10..ca2f7850 100644
  	if(takion_handle_packet_mac(takion, base_type, buf, buf_size) != CHIAKI_ERR_SUCCESS)
  	{
  		free(buf);
-@@ -1201,6 +1331,14 @@ static void takion_flush_data_queue(ChiakiTakion *takion)
+@@ -1201,6 +1339,14 @@ static void takion_flush_data_queue(ChiakiTakion *takion)
  		if(zero_a != 0)
  			CHIAKI_LOGW(takion->log, "Takion received data with unexpected nonzero %#x at buf+6", zero_a);
  
@@ -1616,7 +1766,7 @@ index e344fd10..ca2f7850 100644
  		if(data_type != CHIAKI_TAKION_MESSAGE_DATA_TYPE_PROTOBUF
  				&& data_type != CHIAKI_TAKION_MESSAGE_DATA_TYPE_RUMBLE
  				&& data_type != CHIAKI_TAKION_MESSAGE_DATA_TYPE_TRIGGER_EFFECTS
-@@ -1209,13 +1347,13 @@ static void takion_flush_data_queue(ChiakiTakion *takion)
+@@ -1209,13 +1355,13 @@ static void takion_flush_data_queue(ChiakiTakion *takion)
  			CHIAKI_LOGW(takion->log, "Takion received data with unexpected data type %#x", data_type);
  			chiaki_log_hexdump(takion->log, CHIAKI_LOG_WARNING, entry->packet_buf, entry->packet_size);
  		}
@@ -1633,7 +1783,7 @@ index e344fd10..ca2f7850 100644
  			takion->cb(&event, takion->cb_user);
  		}
  
-@@ -1473,7 +1611,10 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
+@@ -1473,7 +1619,10 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
  	if((takion->disable_audio_video & CHIAKI_VIDEO_DISABLED) && (base_type == TAKION_PACKET_TYPE_VIDEO))
  		return;
  	ChiakiTakionAVPacket packet;
@@ -1645,7 +1795,7 @@ index e344fd10..ca2f7850 100644
  	if((takion->disable_audio_video & CHIAKI_AUDIO_DISABLED) && (base_type == TAKION_PACKET_TYPE_AUDIO) && !packet.is_haptics)
  		return;
  	if(err != CHIAKI_ERR_SUCCESS)
-@@ -1492,7 +1633,14 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
+@@ -1492,7 +1641,14 @@ static void takion_handle_packet_av(ChiakiTakion *takion, uint8_t base_type, uin
  	}
  }
  
@@ -1661,7 +1811,7 @@ index e344fd10..ca2f7850 100644
  {
  	memset(packet, 0, sizeof(ChiakiTakionAVPacket));
  
-@@ -1508,8 +1656,14 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
+@@ -1508,8 +1664,14 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
  
  	packet->uses_nalu_info_structs = ((buf[0] >> 4) & 1) != 0;
  
@@ -1678,7 +1828,7 @@ index e344fd10..ca2f7850 100644
  	size_t av_header_size = v12
  		? (packet->is_video ? CHIAKI_TAKION_V12_AV_HEADER_SIZE_VIDEO : CHIAKI_TAKION_V12_AV_HEADER_SIZE_AUDIO)
  		: (packet->is_video ? CHIAKI_TAKION_V9_AV_HEADER_SIZE_VIDEO : CHIAKI_TAKION_V9_AV_HEADER_SIZE_AUDIO);
-@@ -1530,7 +1684,8 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
+@@ -1530,7 +1692,8 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
  	{
  		packet->unit_index = (uint16_t)((dword_2 >> 0x18) & 0xff);
  		packet->units_in_frame_total = (uint16_t)(((dword_2 >> 0x10) & 0xff) + 1);
@@ -1688,7 +1838,7 @@ index e344fd10..ca2f7850 100644
  	}
  
  	packet->codec = av[8];
-@@ -1546,13 +1701,15 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
+@@ -1546,13 +1709,15 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
  	{
  		packet->word_at_0x18 = ntohs(*((chiaki_unaligned_uint16_t *)(av + 0)));
  		packet->adaptive_stream_index = av[2] >> 5;
@@ -1706,7 +1856,7 @@ index e344fd10..ca2f7850 100644
  		// unknown
  	}
  
-@@ -1565,7 +1722,7 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
+@@ -1565,7 +1730,7 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
  		//av_size -= 2;
  	}
  
@@ -1715,7 +1865,7 @@ index e344fd10..ca2f7850 100644
  	{
  		av += 3;
  		av_size -= 3;
-@@ -1573,7 +1730,17 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
+@@ -1573,7 +1738,17 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
  
  	if(v12 && !packet->is_video)
  	{
@@ -1734,7 +1884,7 @@ index e344fd10..ca2f7850 100644
  		av += 1;
  		av_size -= 1;
  	}
-@@ -1581,17 +1748,54 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
+@@ -1581,17 +1756,54 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
  	packet->data = av;
  	packet->data_size = av_size;
  
