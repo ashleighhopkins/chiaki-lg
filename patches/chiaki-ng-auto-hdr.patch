@@ -1,0 +1,13 @@
+diff --git a/lib/src/launchspec.c b/lib/src/launchspec.c
+index abed382e..4ab81471 100644
+--- a/lib/src/launchspec.c
++++ b/lib/src/launchspec.c
+@@ -79,7 +79,7 @@ CHIAKI_EXPORT int chiaki_launchspec_format(char *buf, size_t buf_size, ChiakiLau
+ 			? "\"videoCodec\":\"hevc\","
+ 			: "\"videoCodec\":\"avc\",";
+ 		extras[2] = chiaki_codec_is_hdr(launch_spec->codec)
+-			? "\"dynamicRange\":\"HDR\","
++			? "\"dynamicRange\":\"AUTO\","
+ 			: "\"dynamicRange\":\"SDR\",";
+ 	}
+ 	else

@@ -122,6 +122,8 @@ class Profile final : public CredentialStore
         auto bytes = user.account.bytes();
         unsigned char encoded[16] = {};
         EVP_EncodeBlock(encoded, reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+        if (w->adding && !w->account[0])
+            COPY(w->account, reinterpret_cast<const char *>(encoded));
         mismatch = strcmp(reinterpret_cast<const char *>(encoded), w->account) != 0;
         if (mismatch || stopped(w) || !user.store || !user.remote_play_refresh)
             return unexpected(Error::unavailable);
@@ -294,4 +296,34 @@ try {
     return refresh_session(w, http);
 } catch (...) {
     return false;
+}
+
+static char *remote_grant(const char *refresh, char **replacement, HttpProvider &http)
+{
+    auto token = RemotePlayRefreshToken::admit(SecretString{std::string_view{refresh}});
+    if (!token)
+        return nullptr;
+    SteadyClock clock;
+    psn::auth::SignIn auth(http, clock);
+    auto issued = auth.refresh(token.value());
+    if (!issued)
+        return nullptr;
+    auto access = issued.value().access.view(), rotated = issued.value().refresh.view();
+    if (access.empty() || access.find_first_of("\r\n") != access.npos)
+        return nullptr;
+    if (!rotated.empty() && rotated != refresh) {
+        *replacement = strndup(rotated.data(), rotated.size());
+        if (!*replacement)
+            return nullptr;
+    }
+    return strndup(access.data(), access.size());
+}
+
+extern "C" char *remote_access(const char *refresh, char **replacement)
+try {
+    DefaultThreadingProvider threads;
+    Https http(threads);
+    return remote_grant(refresh, replacement, http);
+} catch (...) {
+    return nullptr;
 }

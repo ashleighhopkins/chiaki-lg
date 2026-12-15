@@ -21,6 +21,8 @@ typedef struct MicContext MicContext;
 // start_unmuted: unmute as soon as the session is connected (as chiaki-ng's start_mic_unmuted).
 MicContext *mic_new(InputContext *input, ChiakiLog *log, bool start_unmuted);
 void mic_free(MicContext *mic);
+int mic_state(MicContext *mic);
+void mic_toggle(MicContext *mic);
 
 // After chiaki_session_start: create the audio sender, mute the mic, LED on.
 void mic_session_start(MicContext *mic, ChiakiSession *session);

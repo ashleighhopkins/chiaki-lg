@@ -156,6 +156,13 @@ int config_load(AppConfig *cfg, const char *path)
     cfg->auto_bitrate     = json_get_bool(root, "auto_bitrate", false);
     cfg->auto_next_kbps   = json_get_int(root, "auto_next_kbps", 0);
     cfg->auto_sample_time = json_object_get_int64(json_object_object_get(root, "auto_sample_time"));
+    cfg->vibration = json_get_int(root, "vibration", 100);
+    cfg->deadzone = json_get_int(root, "stick_deadzone", 0);
+    cfg->brightness = json_get_int(root, "lightbar_brightness", 100);
+    cfg->trigger_effects = json_get_bool(root, "trigger_effects", true);
+    if (cfg->vibration < 0 || cfg->vibration > 100) cfg->vibration = 100;
+    if (cfg->deadzone < 0 || cfg->deadzone > 30) cfg->deadzone = 0;
+    if (cfg->brightness < 0 || cfg->brightness > 100) cfg->brightness = 100;
     cfg->audio_volume     = json_get_int(root,  "audio_volume",     100);
     cfg->ps5              = json_get_bool(root, "ps5",              true);
     cfg->hw_decode        = json_get_bool(root, "hw_decode",        false);

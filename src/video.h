@@ -7,6 +7,9 @@
 
 typedef struct VideoContext VideoContext;
 
+bool video_hdr_supported(void);
+bool video_hdr_failed(const VideoContext *ctx);
+
 /* hevc_rps_keep: see HevcRps; only used for H.265 sessions, 0 disables. */
 VideoContext *video_init(SS4S_Player *player, int width, int height, int fps, int chiaki_codec,
                          int hevc_rps_keep);

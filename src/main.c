@@ -42,6 +42,9 @@
 #include "ui.h"
 #include "stats.h"
 #include "quality.h"
+#include "stream_menu.h"
+#include "internet.h"
+#include "players.h"
 #include "config_import.h"
 
 #define APP_DIR     "/media/developer/apps/usr/palm/applications/org.homebrew.chiaki"
@@ -135,9 +138,20 @@ static const char *chiaki_level_str(ChiakiLogLevel level)
     }
 }
 
+// Control and registration messages can include credentials at any log level.
+void __wrap_chiaki_log_hexdump(ChiakiLog *log, ChiakiLogLevel level, const uint8_t *data, size_t size)
+{
+    (void)log; (void)level; (void)data; (void)size;
+}
+
+void __wrap_chiaki_log_hexdump_raw(ChiakiLog *log, ChiakiLogLevel level, const uint8_t *data, size_t size)
+{
+    __wrap_chiaki_log_hexdump(log, level, data, size);
+}
+
 static void log_cb(ChiakiLogLevel level, const char *msg, void *user)
 {
-    if (!msg || strstr(msg, "Authorization") || strstr(msg, "Cookie") ||
+    if (!msg || strstr(msg, "Session Id") || strstr(msg, "session Id") || strstr(msg, "LaunchSpec") || strstr(msg, "handshakeKey") || strstr(msg, "Authorization") || strstr(msg, "Cookie") ||
         strstr(msg, "token") || strstr(msg, "account_id") ||
         strstr(msg, "host-id") || strstr(msg, "user-credential"))
         return;
@@ -173,6 +187,8 @@ static void session_event_cb(ChiakiEvent *event, void *user)
     case CHIAKI_EVENT_CONNECTED:
         app_log_always("[APP] Connected to PS5, Remote Play protocol (Takion) version %u\n",
                        chiaki_session_get_takion_version(&g_session));
+        atomic_store(&g_stream_stats.protocol, chiaki_session_get_takion_version(&g_session));
+        atomic_store(&g_stream_stats.initial_rtt_us, (unsigned)g_session.rtt_us);
         g_connected = true;
         mic_session_connected(g_mic);
         break;
@@ -184,25 +200,30 @@ static void session_event_cb(ChiakiEvent *event, void *user)
         g_pin_incorrect = event->login_pin_request.pin_incorrect;
         g_pin_requested = true;
         break;
+    case CHIAKI_EVENT_COUCH:
+        app_log_always("[PLAYERS] Console message %u for player %u, status %u\n",
+                       (unsigned)event->couch.type, (unsigned)event->couch.pad + 1, (unsigned)event->couch.result);
+        if (user) couch_event(user, event);
+        break;
     case CHIAKI_EVENT_RUMBLE:
-        input_set_rumble(g_input_ctx, event->rumble.left, event->rumble.right);
+        input_seat_rumble(g_input_ctx, event->pad, event->rumble.left, event->rumble.right);
         break;
     case CHIAKI_EVENT_LED_COLOR:
         if (!(g_ds_events_logged & 1)) { g_ds_events_logged |= 1;
             app_log("[APP] First LED colour event: %u,%u,%u\n",
                     event->led_state[0], event->led_state[1], event->led_state[2]); }
-        input_set_lightbar(g_input_ctx, event->led_state[0], event->led_state[1], event->led_state[2]);
+        input_seat_lightbar(g_input_ctx, event->pad, event->led_state[0], event->led_state[1], event->led_state[2]);
         break;
     case CHIAKI_EVENT_PLAYER_INDEX:
         if (!(g_ds_events_logged & 2)) { g_ds_events_logged |= 2;
             app_log("[APP] First player index event: %u\n", event->player_index); }
-        input_set_player_index(g_input_ctx, event->player_index);
+        input_seat_player_index(g_input_ctx, event->pad, event->player_index);
         break;
     case CHIAKI_EVENT_TRIGGER_EFFECTS:
         if (!(g_ds_events_logged & 4)) { g_ds_events_logged |= 4;
             app_log("[APP] First trigger effect event: left type 0x%02x, right type 0x%02x\n",
                     event->trigger_effects.type_left, event->trigger_effects.type_right); }
-        input_set_triggers(g_input_ctx, event->trigger_effects.type_left, event->trigger_effects.left,
+        input_seat_triggers(g_input_ctx, event->pad, event->trigger_effects.type_left, event->trigger_effects.left,
                            event->trigger_effects.type_right, event->trigger_effects.right);
         break;
     case CHIAKI_EVENT_MOTION_RESET:
@@ -211,10 +232,7 @@ static void session_event_cb(ChiakiEvent *event, void *user)
         break;
     case CHIAKI_EVENT_QUIT:
         // Log the reason so we can diagnose what triggered the disconnect.
-        app_log_always("[APP] Session quit: reason=%d (%s) reason_str=%s\n",
-                event->quit.reason,
-                chiaki_quit_reason_string(event->quit.reason),
-                event->quit.reason_str ? event->quit.reason_str : "(none)");
+        app_log_always("[APP] Session quit: reason=%d (%s)\n", event->quit.reason, chiaki_quit_reason_string(event->quit.reason));
         g_quit_reason  = event->quit.reason;
         snprintf(g_quit_reason_str, sizeof(g_quit_reason_str), "%s",
                  event->quit.reason_str ? event->quit.reason_str : "");
@@ -389,19 +407,15 @@ static char *psn_refresh_access_token(const char *refresh_token)
     CURL *curl = curl_easy_init();
     if (!curl) { app_log_always("[PSN] curl_easy_init failed\n"); return NULL; }
 
-    const char *token = refresh_token;
-    if (strncmp(token, "v3.", 3) == 0) {
-        token += 3;
-
-    }
-
-    char *enc_token = curl_easy_escape(curl, token, 0);
+    char *enc_token = curl_easy_escape(curl, refresh_token, 0);
     char *enc_scope = curl_easy_escape(curl, PSN_SCOPE, 0);
-    char body[4096];
-    snprintf(body, sizeof(body),
-        "grant_type=refresh_token&refresh_token=%s&scope=%s", enc_token, enc_scope);
+    char *body = NULL;
+    if (enc_token && enc_scope)
+        SDL_asprintf(&body, "grant_type=refresh_token&refresh_token=%s&scope=%s", enc_token, enc_scope);
+    if (enc_token) OPENSSL_cleanse(enc_token, strlen(enc_token));
     curl_free(enc_token);
     curl_free(enc_scope);
+    if (!body) { curl_easy_cleanup(curl); return NULL; }
 
     CurlBuf resp = {0};
     struct curl_slist *hdrs = curl_slist_append(NULL,
@@ -415,6 +429,8 @@ static char *psn_refresh_access_token(const char *refresh_token)
     psn_curl_common(curl, &resp);
 
     CURLcode rc = curl_easy_perform(curl);
+    OPENSSL_cleanse(body, strlen(body));
+    SDL_free(body);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_slist_free_all(hdrs);
@@ -422,12 +438,14 @@ static char *psn_refresh_access_token(const char *refresh_token)
 
     if (rc != CURLE_OK) {
         app_log_always("[PSN] Token refresh curl error: %s\n", curl_easy_strerror(rc));
+        if (resp.buf) OPENSSL_cleanse(resp.buf, resp.len);
         free(resp.buf);
         return NULL;
     }
     app_log_always("[PSN] Token endpoint HTTP %ld (%zu bytes)\n", http_code, resp.len);
     if (http_code != 200) {
         app_log_always("[PSN] Token refresh failed\n");
+        if (resp.buf) OPENSSL_cleanse(resp.buf, resp.len);
         free(resp.buf);
         return NULL;
     }
@@ -437,10 +455,11 @@ static char *psn_refresh_access_token(const char *refresh_token)
         struct json_object *root = json_tokener_parse(resp.buf);
         if (root) {
             struct json_object *tok;
-            if (json_object_object_get_ex(root, "access_token", &tok))
+            if (json_object_object_get_ex(root, "access_token", &tok) && json_object_is_type(tok, json_type_string))
                 access_token = strdup(json_object_get_string(tok));
             json_object_put(root);
         }
+        if (resp.buf) OPENSSL_cleanse(resp.buf, resp.len);
         free(resp.buf);
     }
     if (!access_token)
@@ -1232,14 +1251,6 @@ static bool media_open(Media *m, const AppConfig *cfg, int codec)
         if (SDL_GetWindowWMInfo(g_window, &wm_info)) {
             app_log("[APP] SDL_GetWindowWMInfo OK — subsystem=%d\n",
                     (int)wm_info.subsystem);
-            // On the webOS SDL2 build, the exported window ID is stored in
-            // wm_info as a string pointer.  The field name varies by SDL build;
-            // we log the raw bytes so we can identify it.
-            app_log("[APP] WM info bytes (first 64): ");
-            const unsigned char *raw = (const unsigned char *)&wm_info.info;
-            for (int _i = 0; _i < 64 && _i < (int)sizeof(wm_info.info); _i++)
-                app_log("%02x ", raw[_i]);
-            app_log("\n");
         } else {
             app_log("[APP] SDL_GetWindowWMInfo FAILED: %s\n", SDL_GetError());
         }
@@ -1273,8 +1284,8 @@ static bool media_open(Media *m, const AppConfig *cfg, int codec)
 
 static void media_close(Media *m)
 {
-    audio_fini(m->audio);
     video_fini(m->video);
+    audio_fini(m->audio);
     if (m->player)
         SS4S_PlayerClose(m->player);
     memset(m, 0, sizeof(*m));
@@ -1292,11 +1303,9 @@ static bool pin_prompt_abort(void)
 static UserAction prompt_login_pin(InputContext *input_ctx, bool incorrect)
 {
     char pin[4];
-    input_set_session(input_ctx, NULL);      // the pad drives the prompt, not the console
-    input_set_menu_keys(input_ctx, true);
+    input_set_paused(input_ctx, true);
     UIResult r = ui_run_pin_prompt(g_renderer, incorrect, pin, pin_prompt_abort);
-    input_set_menu_keys(input_ctx, false);
-    input_set_session(input_ctx, &g_session);
+    input_set_paused(input_ctx, false);
 
     if (r == UI_RESULT_CONNECT)
     {
@@ -1314,19 +1323,89 @@ static UserAction prompt_login_pin(InputContext *input_ctx, bool incorrect)
     return g_should_exit ? USER_EXIT : USER_NONE;   // the session ended meanwhile
 }
 
+static void apply_controller(InputContext *input, const AppConfig *cfg)
+{
+    input_set_tuning(input, cfg->vibration, cfg->trigger_effects, cfg->deadzone, cfg->brightness);
+}
+
+static void save_controller(StreamMenu *menu, const AppConfig *cfg, const char *path)
+{
+    if (!menu->dirty) return;
+    struct json_object *root = json_object_from_file(path);
+    if (root) {
+        json_object_object_add(root, "vibration", json_object_new_int(cfg->vibration));
+        json_object_object_add(root, "trigger_effects", json_object_new_boolean(cfg->trigger_effects));
+        json_object_object_add(root, "stick_deadzone", json_object_new_int(cfg->deadzone));
+        json_object_object_add(root, "lightbar_brightness", json_object_new_int(cfg->brightness));
+        menu->dirty = config_save(path, root) != 0;
+        json_object_put(root);
+    }
+    if (menu->dirty) SDL_strlcpy(menu->notice, "Changes could not be saved.", sizeof(menu->notice));
+}
+
+static void control_centre(void)
+{
+    ChiakiControllerState pad;
+    chiaki_controller_state_set_idle(&pad);
+    pad.buttons = CHIAKI_CONTROLLER_BUTTON_PS;
+    chiaki_session_set_controller_state(&g_session, &pad);
+    SDL_Delay(85);
+    pad.buttons = 0;
+    chiaki_session_set_controller_state(&g_session, &pad);
+}
+
+static void keep_remote_renewal(AppConfig *cfg, const char *path, char *renewal)
+{
+    if (!renewal) return;
+    json_object *root = json_object_from_file(path);
+    json_object *list = json_object_object_get(root, "profiles");
+    size_t count = json_object_is_type(list, json_type_array) ? json_object_array_length(list) : 0;
+    bool saved = false;
+    for (size_t i = 0; i <= count; i++) {
+        json_object *entry = i ? json_object_array_get_idx(list, i - 1) : root;
+        const char *id = json_object_get_string(json_object_object_get(entry, "psn_account_id"));
+        const char *old = json_object_get_string(json_object_object_get(entry, "psn_refresh_token"));
+        if (id && old && !strcmp(id, cfg->psn_account_id_b64) && !strcmp(old, cfg->psn_refresh_token)) {
+            json_object_object_add(entry, "psn_refresh_token", json_object_new_string(renewal));
+            saved = config_save(path, root) == 0;
+            break;
+        }
+    }
+    json_object_put(root);
+    if (!saved) app_log_always("[PSN] Could not persist Remote Play renewal\n");
+    AppProfile *p = &cfg->profiles[cfg->profile];
+    OPENSSL_cleanse(p->psn_refresh_token, strlen(p->psn_refresh_token));
+    free(p->psn_refresh_token);
+    cfg->psn_refresh_token = p->psn_refresh_token = renewal;
+}
+
+static UserAction internet_action;
+
+static bool poll_internet(const char *status)
+{
+    if (internet_action == USER_NONE)
+        internet_action = poll_user_action();
+    ui_render_status(g_renderer, status, "Internet Remote Play • Back to cancel");
+    SDL_RenderPresent(g_renderer);
+    return internet_action == USER_NONE;
+}
+
 // ── One session attempt ───────────────────────────────────────────────────────
 
 typedef struct {
     UserAction user;        // what the user did, if anything
     bool connected;         // the console accepted the stream
     ChiakiQuitReason reason;
+    bool retry_sdr;
+    const char *internet_error;
 } SessionResult;
 
 static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, ChiakiLog *chiaki_log,
                                  InputContext *input_ctx, StatsOverlay *stats_overlay,
-                                 const char *title, const char *starting_title, const char *detail)
+                                 const char *title, const char *starting_title, const char *detail,
+                                 const char *config_path)
 {
-    SessionResult res = { USER_NONE, false, CHIAKI_QUIT_REASON_NONE };
+    SessionResult res = { .user = USER_NONE, .reason = CHIAKI_QUIT_REASON_NONE };
 
     // Reset per-session flags before every attempt.
     g_session_ended = false;
@@ -1347,11 +1426,24 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     stats_set_video_format(&g_stream_stats, cfg->video_width, cfg->video_height, cfg->video_fps,
                          info->video_profile.codec);
 
+    app_log_always("[VIDEO] Request %dx%d %s\n", cfg->video_width, cfg->video_height,
+                   info->video_profile.codec == CHIAKI_CODEC_H265_HDR ? "HDR Auto" : "SDR");
     // Show a minimal loading screen immediately.
     ui_render_status(g_renderer, title, detail);
     SDL_RenderPresent(g_renderer);
 
-    if (cfg->wakeup)
+    if (cfg->internet_once) {
+        internet_action = USER_NONE;
+        char *renewal = NULL;
+        bool ready = internet_prepare(info, cfg->psn_refresh_token, cfg->internet_duid, NULL,
+                                      poll_internet, &res.internet_error, &renewal);
+        keep_remote_renewal(cfg, config_path, renewal);
+        if (!ready) {
+            res.user = internet_action == USER_EXIT ? USER_EXIT : USER_CANCEL;
+            if (internet_action != USER_NONE) res.internet_error = NULL;
+            return res;
+        }
+    } else if (cfg->wakeup)
     {
         res.user = wake_console(cfg, chiaki_log, title, detail);
         if (res.user != USER_NONE)
@@ -1359,10 +1451,15 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     }
 
     Media media;
-    if (!media_open(&media, cfg, info->video_profile.codec))
+    if (!media_open(&media, cfg, info->video_profile.codec)) {
+        internet_discard(info);
+        res.retry_sdr = info->video_profile.codec == CHIAKI_CODEC_H265_HDR;
         return res;
+    }
 
-    ChiakiErrorCode err = chiaki_session_init(&g_session, info, chiaki_log);
+    static ChiakiLog internet_log = { .level_mask = 0 };
+    ChiakiErrorCode err = chiaki_session_init(&g_session, info, cfg->internet_once ? &internet_log : chiaki_log);
+    info->holepunch_session = NULL; // owned by libchiaki from init, including its failure paths
     if (err != CHIAKI_ERR_SUCCESS)
     {
         app_log("[APP] chiaki_session_init failed: %s\n", chiaki_error_string(err));
@@ -1370,7 +1467,10 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
         return res;
     }
 
-    chiaki_session_set_event_cb(&g_session, session_event_cb, NULL);
+    Couch couch = {0};
+    Players players = {0};
+    if (cfg->ps5) couch_init(&couch, &g_session, (const uint8_t *)&info->psn_account_id);
+    chiaki_session_set_event_cb(&g_session, session_event_cb, &couch);
     chiaki_session_set_video_sample_cb(&g_session,
         video_sample_cb, media.video);
     app_log("[APP] Video callback registered\n");
@@ -1392,6 +1492,7 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     {
         app_log("[APP] chiaki_session_start failed: %s\n", chiaki_error_string(err));
         chiaki_session_fini(&g_session);
+        couch_fini(&couch);
         media_close(&media);
         return res;
     }
@@ -1400,6 +1501,8 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     // controller state updates. The reader thread was started in
     // input_init() and waits for a non-NULL session pointer.
     input_set_session(input_ctx, &g_session);
+    if (couch.session) players_init(&players, &couch, input_ctx, cfg);
+    Uint32 last_players_ms = 0;
     mic_session_start(g_mic, &g_session);
     app_log_always("[APP] Session started — entering event loop\n");
 
@@ -1409,14 +1512,45 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     // Track when the first video frame arrives so we can show a
     // brief startup hint ("Press UP for stats overlay").
     uint32_t stream_start_ms = 0;
+    StreamMenu menu = {0};
+    bool explicit_sleep = false;
+    CouchStatus previous[4] = {0};
+    char player_notice[96] = "";
+    Uint32 player_notice_until = 0;
+    Uint32 last_pointer_click = 0;
 
     while (!g_session_ended && res.user == USER_NONE)
     {
-        input_set_menu_keys(input_ctx, !g_have_video_frame);
+        input_set_menu_keys(input_ctx, !g_have_video_frame || menu.page != MENU_CLOSED);
+        if (players.couch && g_have_video_frame && SDL_GetTicks() - last_players_ms >= 16) {
+            players_tick(&players);
+            last_players_ms = SDL_GetTicks();
+            for (int pad = 1; pad <= 3; ++pad) {
+                CouchStatus state = couch_status(&couch, pad);
+                if (state == previous[pad]) continue;
+                previous[pad] = state;
+                snprintf(player_notice, sizeof(player_notice), "Player %d • %s", pad + 1,
+                         players_status_text(&players, pad));
+                app_log_always("[PLAYERS] %s\n", player_notice);
+                player_notice_until = last_players_ms + 3500;
+            }
+            if (players.pin_pad && !g_pin_requested && menu.page != MENU_PLAYERS) {
+                save_controller(&menu, cfg, config_path);
+                input_set_paused(input_ctx, true);
+                stream_menu_open(&menu, cfg->ps5, true);
+                menu.page = MENU_PLAYERS;
+            }
+        }
         if (g_should_exit)
             res.user = USER_EXIT;
         if (res.user == USER_NONE && g_pin_requested)
         {
+            if (menu.page == MENU_PLAYERS) players_close(&players);
+            if (menu.page != MENU_CLOSED) {
+                save_controller(&menu, cfg, config_path);
+                menu.page = MENU_CLOSED;
+                input_set_paused(input_ctx, false);
+            }
             g_pin_requested = false;
             res.user = prompt_login_pin(input_ctx, g_pin_incorrect);
             continue;
@@ -1431,6 +1565,76 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
                 res.user = USER_EXIT;
                 break;
             }
+            bool pointer = ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT;
+            if (g_have_video_frame && (pointer || ev.type == SDL_MOUSEMOTION)) {
+                if (!pointer && menu.page == MENU_CLOSED) continue;
+                int x = pointer ? ev.button.x : ev.motion.x;
+                int y = pointer ? ev.button.y : ev.motion.y;
+                SDL_Keycode target = menu.page == MENU_PLAYERS ?
+                    players_pointer(&players, x, y, pointer) : stream_menu_pointer(&menu, x, y, pointer);
+                if (!pointer) {
+                    SDL_ShowCursor(SDL_ENABLE);
+                    continue;
+                }
+                last_pointer_click = SDL_GetTicks();
+                if (!target) continue;
+                ev = (SDL_Event){.type = SDL_KEYDOWN};
+                ev.key.keysym.sym = target;
+            }
+            if (g_have_video_frame && ev.type == SDL_KEYDOWN) {
+                SDL_Keycode key = ev.key.keysym.sym;
+                if (!pointer && last_pointer_click && SDL_GetTicks() - last_pointer_click < 150 &&
+                    (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == 1073741912)) continue;
+                if (!pointer) SDL_ShowCursor(SDL_DISABLE);
+                bool from_pad = ev.key.windowID == INPUT_MENU_WINDOW;
+                if (menu.page == MENU_CLOSED && from_pad) continue;
+                if (menu.page == MENU_CLOSED && !ev.key.repeat &&
+                    (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == 1073741912)) {
+                    input_set_paused(input_ctx, true);
+                    stream_menu_open(&menu, cfg->ps5, players.couch != NULL);
+                    menu.mic = mic_state(g_mic);
+                    continue;
+                }
+                if (menu.page != MENU_CLOSED) {
+                    if (menu.page == MENU_PLAYERS) {
+                        if (players_key(&players, key, ev.key.repeat)) {
+                            stream_menu_key(&menu, cfg, SDLK_ESCAPE, false);
+                        } else if (players_resume(&players)) {
+                            // The PS5 may display a prompt. Preserve the pending join but release the UI.
+                            menu.page = MENU_CLOSED;
+                            SDL_ShowCursor(SDL_DISABLE);
+                            input_set_paused(input_ctx, false);
+                            app_log_always("[PLAYERS] Join sent for player %d, game resumed\n", players.row + 1);
+                        }
+                        continue;
+                    }
+                    StreamCommand action = stream_menu_key(&menu, cfg, key, ev.key.repeat);
+                    switch (action) {
+                    case MENU_MIC: mic_toggle(g_mic); break;
+                    case MENU_ADJUST: apply_controller(input_ctx, cfg); break;
+                    case MENU_SAVE: save_controller(&menu, cfg, config_path); break;
+                    case MENU_STATS: stats_overlay_toggle(stats_overlay); break;
+                    case MENU_SLEEP:
+                    case MENU_DISCONNECT:
+                        explicit_sleep = action == MENU_SLEEP;
+                        res.user = USER_CANCEL;
+                        break;
+                    case MENU_HOME:
+                    case MENU_CENTRE:
+                    case MENU_RESUME:
+                        if (action == MENU_HOME) chiaki_session_go_home(&g_session);
+                        if (action == MENU_CENTRE) control_centre();
+                        save_controller(&menu, cfg, config_path);
+                        menu.page = MENU_CLOSED;
+                        SDL_ShowCursor(SDL_DISABLE);
+                        input_set_paused(input_ctx, false);
+                        break;
+                    default: break;
+                    }
+                    continue;
+                }
+            }
+            if (menu.page != MENU_CLOSED) continue;
             // TV remote Back button → exit the app (not forwarded to PS5).
             // Before the first frame it only cancels the connection attempt.
             // All gamepad buttons are handled in input.c's evdev reader thread
@@ -1486,6 +1690,11 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
         if (res.user != USER_NONE)
             break;
 
+        if (info->video_profile.codec == CHIAKI_CODEC_H265_HDR && video_hdr_failed(media.video)) {
+            res.retry_sdr = true;
+            break;
+        }
+
         // While we're waiting for the first video sample, show an opaque
         // loading screen. Once video starts, switch back to transparent
         // frames so the NDL plane underneath shows through.
@@ -1511,7 +1720,8 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
             SDL_RenderClear(g_renderer);
 
             // Update + draw stats overlay (if enabled)
-            if (stats_overlay->enabled)
+            stats_overlay->inspecting = menu.page == MENU_GRAPH;
+            if (stats_overlay->enabled || stats_overlay->inspecting)
             {
                 int lat_us = 0;
                 if (SS4S_PlayerGetVideoLatency(media.player, 1000000, &lat_us))
@@ -1522,13 +1732,22 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
                     atomic_store_explicit(&g_stream_stats.video_latency_ms, -1, memory_order_relaxed);
             }
             stats_overlay_update(stats_overlay, &g_stream_stats, SDL_GetTicks());
-            if (stats_overlay->enabled)
+            if (menu.page != MENU_CLOSED) {
+                menu.mic = mic_state(g_mic);
+                if (menu.page == MENU_PLAYERS)
+                    players_render(g_renderer, &players);
+                else
+                    stream_menu_render(g_renderer, &menu, cfg, stats_overlay);
+            } else if (stats_overlay->enabled)
                 ui_render_stats_overlay(g_renderer, stats_overlay->text);
 
             // Show a brief startup hint for 6 seconds (with 1s fade-out)
             // so users know they can press UP for the stats overlay.
             // Skip the hint if the stats overlay is already visible.
-            if (!stats_overlay->enabled && stream_start_ms != 0)
+            if (menu.page == MENU_CLOSED && player_notice[0] &&
+                (Sint32)(player_notice_until - SDL_GetTicks()) > 0) {
+                ui_render_hint(g_renderer, player_notice, 1.0f);
+            } else if (menu.page == MENU_CLOSED && !stats_overlay->enabled && stream_start_ms != 0)
             {
                 const uint32_t hint_duration_ms = 6000;
                 const uint32_t fade_ms = 1000;
@@ -1538,7 +1757,7 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
                     float opacity = 1.0f;
                     if (elapsed > hint_duration_ms - fade_ms)
                         opacity = (float)(hint_duration_ms - elapsed) / (float)fade_ms;
-                    ui_render_hint(g_renderer, "Press UP on remote for stream stats", opacity);
+                    ui_render_hint(g_renderer, "OK   Controls     •     Up   Stream statistics", opacity);
                 }
             }
 
@@ -1553,7 +1772,7 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     res.reason    = g_quit_reason;
 
     // The stream is gone: say so while the session shuts down.
-    if (res.user == USER_NONE && g_connected)
+    if (res.user == USER_NONE && g_connected && !res.retry_sdr)
     {
         ui_render_status(g_renderer, "Disconnected", "Connection to the console was lost");
         SDL_RenderPresent(g_renderer);
@@ -1562,7 +1781,7 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     // ── Session teardown ──────────────────────────────────────────────────
     // Only send the sleep command if WE are the one exiting (Home button etc).
     // If the PS5 itself went to Rest Mode, it already sent the goodbye — skip it.
-    if (cfg->sleep_on_exit && res.user == USER_EXIT && g_connected
+    if ((explicit_sleep || (cfg->sleep_on_exit && res.user == USER_EXIT)) && g_connected
         && !g_ps5_sleeping)
     {
         app_log("[APP] Sending PS5 to rest mode\n");
@@ -1571,12 +1790,21 @@ static SessionResult run_session(AppConfig *cfg, ChiakiConnectInfo *info, Chiaki
     }
 
     // Detach session from evdev reader before tearing down the session.
+    save_controller(&menu, cfg, config_path);
+    SDL_ShowCursor(SDL_DISABLE);
+    players_fini(&players);
     mic_session_stop(g_mic);
     input_set_session(input_ctx, NULL);
+    input_set_paused(input_ctx, false);
     app_log_always("[APP] Stopping session (reason=%d)\n", (int)g_quit_reason);
     chiaki_session_stop(&g_session);
     chiaki_session_join(&g_session);
+    couch_fini(&couch);
     chiaki_session_fini(&g_session);
+    QualityReading final_quality = quality_read();
+    if (final_quality.stream_width)
+        app_log_always("[VIDEO] Requested %dx%d, received %ux%u\n", cfg->video_width, cfg->video_height,
+                       final_quality.stream_width, final_quality.stream_height);
     media_close(&media);
     return res;
 }
@@ -1600,7 +1828,7 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
     {
         if(force_h264)
             requested_codec = CHIAKI_CODEC_H264;
-        else if(want_h265_hdr)
+        else if(want_h265_hdr && cfg->takion_version != 12 && video_hdr_supported())
             requested_codec = CHIAKI_CODEC_H265_HDR;
         else
             requested_codec = CHIAKI_CODEC_H265;
@@ -1612,6 +1840,9 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
         if(want_h265_hdr)
             app_log_always("[APP] video_codec=h265_hdr requested but ps5=false - forcing H.264\n");
     }
+
+    if (want_h265_hdr && requested_codec != CHIAKI_CODEC_H265_HDR)
+        app_log_always("[VIDEO] HDR unavailable for this display or protocol, using SDR\n");
 
     // ── Build connect info (done once, reused across reconnects) ──────────────
     ChiakiConnectInfo info;
@@ -1658,7 +1889,7 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
     info.video_profile.height  = cfg->video_height;
     info.video_profile.max_fps = cfg->video_fps;
     info.video_profile.bitrate = cfg->auto_bitrate
-        ? quality_start(cfg->video_height, cfg->auto_next_kbps, cfg->auto_sample_time, time(NULL))
+        ? quality_start(cfg->video_height, cfg->auto_next_kbps, cfg->internet_once ? 0 : cfg->auto_sample_time, time(NULL))
         : cfg->video_bitrate;
 
     info.video_profile.codec = requested_codec;
@@ -1670,6 +1901,7 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
     info.enable_dualsense = cfg->enable_dualsense && input_has_dualsense_output(input_ctx);
     app_log("[APP] DualSense mode: %s\n", info.enable_dualsense ? "on" :
             cfg->enable_dualsense ? "off (no DualSense with Bluetooth output)" : "off (config)");
+    apply_controller(input_ctx, cfg);
     input_set_bt_haptics(input_ctx, info.enable_dualsense && cfg->dualsense_haptics);
     if (info.enable_dualsense && cfg->dualsense_mic)
         g_mic = mic_new(input_ctx, chiaki_log, cfg->dualsense_mic_unmuted);
@@ -1694,12 +1926,15 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
                        info.video_profile.bitrate);
         SessionResult res = run_session(cfg, &info, chiaki_log, input_ctx, stats_overlay,
                                         title, lost ? title : "Starting stream",
-                                        failures || lost ? detail : "Please wait");
+                                        failures || lost ? detail : "Please wait", config_path);
+        if (res.internet_error) SDL_strlcpy(notice, res.internet_error, notice_size);
         if (cfg->auto_bitrate && res.connected) {
             QualityReading q = quality_read();
             if (q.samples) {
-                cfg->auto_next_kbps = q.next_kbps;
-                cfg->auto_sample_time = time(NULL);
+                if (!cfg->internet_once) {
+                    cfg->auto_next_kbps = q.next_kbps;
+                    cfg->auto_sample_time = time(NULL);
+                }
                 info.video_profile.bitrate = q.next_kbps;
                 app_log_always("[VIDEO] Auto next request %d kbps after %u samples\n", q.next_kbps, q.samples);
             }
@@ -1708,6 +1943,16 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
         {
             user = res.user;
             break;
+        }
+
+        if (res.retry_sdr && !g_ps5_sleeping && info.video_profile.codec == CHIAKI_CODEC_H265_HDR) {
+            info.video_profile.codec = CHIAKI_CODEC_H265;
+            lost |= res.connected;
+            app_log_always("[VIDEO] HDR unavailable, retrying once in SDR\n");
+            input_set_menu_keys(input_ctx, true);
+            user = wait_with_status(1800, "Switching to SDR", "HDR unavailable • Back to cancel");
+            if (user != USER_NONE) break;
+            continue;
         }
 
         const char *final = quit_reason_final(res.reason, g_quit_reason_str);
@@ -1748,7 +1993,7 @@ static UserAction run_stream(AppConfig *cfg, ChiakiLog *chiaki_log, InputContext
             break;
     }
 
-    if (cfg->auto_bitrate && cfg->auto_sample_time > 0) {
+    if (!cfg->internet_once && cfg->auto_bitrate && cfg->auto_sample_time > 0) {
         struct json_object *root = json_object_from_file(config_path);
         if (root && json_object_get_boolean(json_object_object_get(root, "auto_bitrate")) &&
             json_object_get_int(json_object_object_get(root, "video_height")) == cfg->video_height) {

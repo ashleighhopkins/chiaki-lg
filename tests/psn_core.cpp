@@ -34,6 +34,9 @@ class Fixture final : public HttpProvider
             r.body.assign(page);
         else if (url == bundle_url)
             r.body.assign(bundle);
+        else if (url == "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token")
+            r.body.assign(
+                R"({"access_token":"sample-access","refresh_token":"sample-new","expires_in":3600,"token_type":"bearer"})");
         else if (url == ticket_url) {
             tickets++;
             r.status_code = 201;
@@ -92,6 +95,13 @@ int main()
     Worker w = {};
     w.needs_name = true;
     COPY(w.account, "AQAAAAAAAAA=");
+    char *replacement = nullptr;
+    char *access = remote_grant("sample-old", &replacement, http);
+    assert(access && replacement && !strcmp(access, "sample-access") &&
+           !strcmp(replacement, "sample-new"));
+    free(access);
+    free(replacement);
+    puts("PASS Remote Play access renewal and rotation");
     bool accepted = login(&w, http, threads);
     std::printf("accepted=%d tickets=%d polls=%d grants=%d codes=%d\n", accepted, http.tickets,
                 http.polls, http.grants, codes);
@@ -168,6 +178,14 @@ int main()
     rmdir(temp);
     puts("Encrypted save, reopen after expiry, silent renewal without app refresh, outage, revocation, "
          "account binding and tamper checks passed");
+    Worker newcomer = {};
+    newcomer.adding = true;
+    newcomer.needs_name = true;
+    Fixture new_account;
+    new_account.polls = 2;
+    assert(login(&newcomer, new_account, threads));
+    assert(!strcmp(newcomer.account, w.account) && !strcmp(newcomer.online_id, "Sample"));
+    puts("Approved new account available for pairing");
     Worker other = {};
     COPY(other.account, "AgAAAAAAAAA=");
     Fixture mismatch;

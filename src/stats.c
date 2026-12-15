@@ -16,6 +16,8 @@ void stats_reset(StreamStatsCounters *c)
 {
     if(!c)
         return;
+    atomic_store(&c->protocol, 0);
+    atomic_store(&c->initial_rtt_us, 0);
     atomic_store_explicit(&c->video_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&c->video_frames, 0, memory_order_relaxed);
     atomic_store_explicit(&c->video_feed_fail, 0, memory_order_relaxed);
@@ -58,8 +60,8 @@ static const char *codec_to_str(int codec)
 {
     switch(codec)
     {
-        case CHIAKI_CODEC_H265: return "H.265";
-        case CHIAKI_CODEC_H265_HDR: return "H.265 HDR";
+        case CHIAKI_CODEC_H265: return "HEVC SDR";
+        case CHIAKI_CODEC_H265_HDR: return "HEVC HDR10";
         case CHIAKI_CODEC_H264: return "H.264";
         default: return "Unknown";
     }
@@ -80,7 +82,7 @@ static int query_video_render_buf_frames(void)
 
 void stats_overlay_update(StatsOverlay *o, const StreamStatsCounters *c, uint32_t now_ms)
 {
-    if(!o || !c || !o->enabled)
+    if(!o || !c)
         return;
 
     const uint32_t sample_period_ms = 500;
@@ -118,7 +120,7 @@ void stats_overlay_update(StatsOverlay *o, const StreamStatsCounters *c, uint32_
 
     // Estimated pipeline buffer latency (video render queue). This is only a proxy for
     // "how much video is buffered", not a full end-to-end network latency.
-    o->video_buf_frames = query_video_render_buf_frames();
+    o->video_buf_frames = o->enabled || o->inspecting ? query_video_render_buf_frames() : -1;
     o->latency_ms = -1;
     if(o->video_buf_frames >= 0)
     {
@@ -147,8 +149,32 @@ void stats_overlay_update(StatsOverlay *o, const StreamStatsCounters *c, uint32_
         snprintf(latency_line, sizeof(latency_line), "Latency: n/a\n");
 
     char quality[130] = "";
+    QualityReading q = quality_read();
+    char picture[112];
+    if (q.stream_width && q.stream_height)
+        snprintf(picture, sizeof(picture), "Received %ux%u  %s", q.stream_width, q.stream_height, codec_to_str(vcodec));
+    else
+        snprintf(picture, sizeof(picture), "Waiting for video format");
+    o->repaired = q.repaired;
+    o->unrecovered = q.unrecovered;
+    snprintf(o->picture, sizeof(o->picture), "%s   •   Requested %dx%d at %d fps", picture, vw, vh, vfps_cfg);
+    unsigned rtt = atomic_load(&c->initial_rtt_us);
+    char timing[60] = "Setup RTT unavailable";
+    if (rtt && rtt != 1000)
+        snprintf(timing, sizeof(timing), "Setup RTT %.1f ms", rtt / 1000.0);
+    snprintf(o->transport, sizeof(o->transport), "Takion %u   •   %s   •   %s %d Mbps",
+             atomic_load(&c->protocol), timing, o->automatic ? "Auto next" : "Manual",
+             (o->automatic ? q.next_kbps : q.requested_kbps) / 1000);
+    if (dt > 0) {
+        float *line = o->history[o->history_pos];
+        line[0] = o->mbps_video;
+        line[1] = q.samples ? q.loss_per_mille / 10.0f : -1;
+        line[2] = q.intervals ? q.jitter_us / 1000.0f : -1;
+        line[3] = vlat_ms_reported;
+        o->history_pos = (o->history_pos + 1) % STATS_HISTORY;
+        if (o->history_count < STATS_HISTORY) o->history_count++;
+    }
     if (o->automatic) {
-        QualityReading q = quality_read();
         char loss[40] = "Measuring video loss";
         if (q.samples) snprintf(loss, sizeof(loss), "Video loss: %u.%u%%",
                                 q.loss_per_mille / 10, q.loss_per_mille % 10);
@@ -157,12 +183,12 @@ void stats_overlay_update(StatsOverlay *o, const StreamStatsCounters *c, uint32_
     }
     snprintf(o->text, sizeof(o->text),
         "%s"
-        "Video: %dx%d  %s\n"
+        "Requested %dx%d at %d fps\n%s\n"
         "Bitrate: %.2f Mbps  (V %.2f / A %.2f)\n"
         "FPS: %.1f\n"
         "%s"
         "Video feed errors: %llu\n",
-        quality, vw, vh, codec_to_str(vcodec),
+        quality, vw, vh, vfps_cfg, picture,
         o->mbps_total, o->mbps_video, o->mbps_audio,
         o->fps,
         latency_line,

@@ -486,11 +486,27 @@ echo "=== Patching chiaki-ng sources for webOS ==="
 # Takion protocol 15/20, as current PS5 Remote Play clients negotiate, with fallback to 12.
 # Made against chiaki-ng 83b29398.
 TAKION_PATCH="$SCRIPT_DIR/patches/chiaki-ng-takion-v20.patch"
-if git -C "$CHIAKI_NG_DIR" apply --reverse --check "$TAKION_PATCH" 2>/dev/null; then
+COUCH_PATCH="$SCRIPT_DIR/patches/chiaki-ng-couch.patch"
+if git -C "$CHIAKI_NG_DIR" apply --reverse --check "$COUCH_PATCH" 2>/dev/null; then
+    echo "-- takion v20 and couch support: already applied"
+elif git -C "$CHIAKI_NG_DIR" apply --reverse --check "$TAKION_PATCH" 2>/dev/null; then
     echo "-- takion v20: already applied"
 else
     git -C "$CHIAKI_NG_DIR" apply "$TAKION_PATCH"
     echo "-- takion v20: applied"
+fi
+
+if ! git -C "$CHIAKI_NG_DIR" apply --reverse --check "$COUCH_PATCH" 2>/dev/null; then
+    git -C "$CHIAKI_NG_DIR" apply "$COUCH_PATCH"
+fi
+HDR_PATCH="$SCRIPT_DIR/patches/chiaki-ng-auto-hdr.patch"
+if ! git -C "$CHIAKI_NG_DIR" apply --reverse --check "$HDR_PATCH" 2>/dev/null; then
+    git -C "$CHIAKI_NG_DIR" apply "$HDR_PATCH"
+fi
+
+INTERNET_PATCH="$SCRIPT_DIR/patches/chiaki-ng-internet.patch"
+if ! git -C "$CHIAKI_NG_DIR" apply --reverse --check "$INTERNET_PATCH" 2>/dev/null; then
+    git -C "$CHIAKI_NG_DIR" apply "$INTERNET_PATCH"
 fi
 
 # pthread_clockjoin_np was added in glibc 2.30.

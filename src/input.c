@@ -119,6 +119,7 @@ typedef struct {
     int  fd;
     char path[64];
     DevKind kind;
+    int seat;
     char uniq[32];      // shared by a pad's main, Touchpad and Motion Sensors nodes
     TouchSlot slots[TOUCH_SLOTS];
     int  cur_slot;
@@ -155,13 +156,26 @@ typedef struct {
     ChiakiAccelNewZero       real;   // last real accel sample (in g)
 } MotionState;
 
-struct InputContext {
+typedef struct {
     ChiakiControllerState state;
-    MotionState           motion;
+    MotionState motion;
+    ChiakiSession *session;
+    uint32_t blocked;
+    bool block_l2, block_r2, block_left, block_right;
+    int8_t blocked_touch[TOUCH_SLOTS];
+} Seat;
+
+struct InputContext {
+    Seat seats[MAX_GAMEPADS];
+    uint32_t remote;
+    bool paused;
+    int vibration, brightness, deadzone;
+    bool triggers, have_light[MAX_GAMEPADS];
+    uint8_t light[MAX_GAMEPADS][3];
     pthread_mutex_t       out_mutex;     // hidraw fds, sequence, last trigger state
     uint8_t               out_seq;
     unsigned              out_logged;    // one log line per report kind
-    bool                  trig_valid;
+    bool                  trig_valid[MAX_GAMEPADS];
     bool                  rumble_logged;
     uint32_t              hap_frames_total;  // per session, for the log
     uint16_t              hap_peak;
@@ -170,7 +184,7 @@ struct InputContext {
     int                   hap_frames;
     uint8_t               hap_sent;      // last strength sent, 0 = motors off
     struct timespec       hap_last;      // last frame received
-    uint8_t               trig_last[22];
+    uint8_t               trig_last[MAX_GAMEPADS][22];
     pthread_mutex_t       state_mutex;
 
     // Mic stream: while the DualSense sends mic frames, the pad state comes from hidraw
@@ -203,11 +217,103 @@ struct InputContext {
 
     pthread_t     reader_thread;
     volatile bool running;
-    volatile bool menu_keys;     // pad drives an app menu: buttons become key events
+    bool          menu_keys;     // pad drives an app menu: buttons become key events
     uint32_t menu_buttons;       // buttons held at the last menu check
 
-    ChiakiSession *session;
 };
+
+// Each node keeps its seat even when hotplug compacts the device array.
+// state_mutex serializes every publish with pause, detach and session teardown.
+static bool available_locked(InputContext *ctx, int seat)
+{
+    for (int i = 0; i < ctx->num_pads; ++i) {
+        GamepadDev *p = &ctx->pads[i];
+        if (p->fd >= 0 && p->kind == DEV_PAD && p->seat == seat) return true;
+    }
+    return false;
+}
+
+static bool targets(const GamepadDev *pad, int seat)
+{
+#ifdef CHIAKI_ENABLE_COUCH
+    return pad->seat == seat;
+#else
+    (void)pad;
+    return seat == 0;
+#endif
+}
+
+static void send_locked(InputContext *ctx, int index, ChiakiControllerState *state)
+{
+    ChiakiSession *session = ctx->seats[index].session;
+    if (!session) return;
+    if (!index) chiaki_session_set_controller_state(session, state);
+#ifdef CHIAKI_ENABLE_COUCH
+    else chiaki_session_set_couch_state(session, index, state);
+#endif
+}
+
+static void neutral_locked(InputContext *ctx, int index)
+{
+    ChiakiControllerState idle;
+    chiaki_controller_state_set_idle(&idle);
+    send_locked(ctx, index, &idle);
+}
+
+static void block_held(Seat *seat)
+{
+    ChiakiControllerState *s = &seat->state;
+    seat->blocked = s->buttons;
+    seat->block_l2 = s->l2_state != 0;
+    seat->block_r2 = s->r2_state != 0;
+    // Allow a little resting drift when deciding if a stick was held.
+    seat->block_left = abs(s->left_x) > 2048 || abs(s->left_y) > 2048;
+    seat->block_right = abs(s->right_x) > 2048 || abs(s->right_y) > 2048;
+    for (int i = 0; i < TOUCH_SLOTS; ++i) seat->blocked_touch[i] = s->touches[i].id;
+}
+
+static void filter_stick(int16_t *x, int16_t *y, bool *blocked, int deadzone)
+{
+    if (abs(*x) <= 2048 && abs(*y) <= 2048) *blocked = false;
+    int threshold = 32768 * deadzone / 100;
+    if (*blocked || (abs(*x) <= threshold && abs(*y) <= threshold)) *x = *y = 0;
+}
+
+static ChiakiControllerState filtered(Seat *seat, int deadzone)
+{
+    ChiakiControllerState s = seat->state;
+    seat->blocked &= s.buttons;
+    s.buttons &= ~seat->blocked;
+    if (!s.l2_state) seat->block_l2 = false;
+    if (!s.r2_state) seat->block_r2 = false;
+    if (seat->block_l2) s.l2_state = 0;
+    if (seat->block_r2) s.r2_state = 0;
+    filter_stick(&s.left_x, &s.left_y, &seat->block_left, deadzone);
+    filter_stick(&s.right_x, &s.right_y, &seat->block_right, deadzone);
+    for (int i = 0; i < TOUCH_SLOTS; ++i) {
+        if (seat->blocked_touch[i] == s.touches[i].id) s.touches[i].id = -1;
+        else seat->blocked_touch[i] = -1;
+    }
+    return s;
+}
+
+static void publish_locked(InputContext *ctx, int index)
+{
+    if (ctx->paused) return;
+#ifndef CHIAKI_ENABLE_COUCH
+    index = 0;
+#endif
+    if (!ctx->seats[index].session) return;
+    ChiakiControllerState snap = filtered(&ctx->seats[index], ctx->deadzone);
+#ifndef CHIAKI_ENABLE_COUCH
+    for (int i = 1; i < MAX_GAMEPADS; ++i) {
+        ChiakiControllerState other = filtered(&ctx->seats[i], ctx->deadzone);
+        chiaki_controller_state_or(&snap, &snap, &other);
+    }
+#endif
+    if (!index) snap.buttons |= ctx->remote;
+    send_locked(ctx, index, &snap);
+}
 
 // ── Normalize evdev ABS value → int16 ─────────────────────────────────────────
 static int16_t normalize_axis(int val, int min, int max)
@@ -618,13 +724,18 @@ static void hid_ownership_update(InputContext *ctx)
     if (owns == ctx->hid_owned) { pthread_mutex_unlock(&ctx->state_mutex); return; }
     ctx->hid_owned = owns;
     for (int i = 0; i < ctx->num_pads; i++) {
-        touch_release_all(&ctx->state, &ctx->pads[i]);
-        ctx->state.buttons &= ~ctx->pads[i].hid_buttons;
-        ctx->pads[i].hid_buttons = 0;
+        GamepadDev *d = &ctx->pads[i];
+        if (!targets(d, 0)) continue;
+        Seat *seat = &ctx->seats[d->seat];
+        touch_release_all(&seat->state, d);
+        seat->state.buttons &= ~d->hid_buttons;
+        d->hid_buttons = 0;
+        if (d->hid_fd >= 0) {
+            chiaki_controller_state_set_idle(&seat->state);
+            publish_locked(ctx, d->seat);
+        }
     }
-    ChiakiControllerState snap = ctx->state;
     pthread_mutex_unlock(&ctx->state_mutex);
-    if (ctx->session) chiaki_session_set_controller_state(ctx->session, &snap);
     app_log("[INPUT] Pad state now from %s (hidraw reports so far: %u state, %u mic)\n",
             owns ? "hidraw" : "evdev", ctx->hid_state_reports, ctx->hid_mic_frames);
 }
@@ -649,6 +760,7 @@ static void read_ds5_hidraw(InputContext *ctx, GamepadDev *pad)
         uint8_t buf[128];
         ssize_t n = read(pad->hid_fd, buf, sizeof(buf));
         if (n <= 0) return;
+        if (!targets(pad, 0)) continue;
         Ds5Input in;
         const uint8_t *opus = NULL;
         size_t opus_len = 0;
@@ -694,8 +806,10 @@ static void read_ds5_hidraw(InputContext *ctx, GamepadDev *pad)
         }
         if (!hid_owns(ctx)) continue;
         pthread_mutex_lock(&ctx->state_mutex);
-        apply_ds5_input(&ctx->state, pad, &ctx->motion, &in);
-        ChiakiControllerState snap = ctx->state;
+        Seat *seat = &ctx->seats[pad->seat];
+        apply_ds5_input(&seat->state, pad, &seat->motion, &in);
+        publish_locked(ctx, pad->seat);
+        ChiakiControllerState snap = seat->state;
         pthread_mutex_unlock(&ctx->state_mutex);
         uint32_t t = monotonic_us();
         if ((uint32_t)(t - ctx->hid_log_us) >= 5000000u) {
@@ -704,15 +818,14 @@ static void read_ds5_hidraw(InputContext *ctx, GamepadDev *pad)
                     snap.buttons, snap.l2_state, snap.r2_state, snap.left_x, snap.left_y,
                     snap.right_x, snap.right_y, ctx->hid_state_reports, ctx->hid_mic_frames, ctx->kern_mute_edges, ctx->mic_fixes, ctx->muted_reports);
         }
-        if (ctx->session)
-            chiaki_session_set_controller_state(ctx->session, &snap);
+
     }
 }
 
 // While the mic streams, evdev nodes of a pad read through hidraw are drained, not applied.
 static bool evdev_suppressed(InputContext *ctx, const GamepadDev *d)
 {
-    if (!hid_owns(ctx) || !d->uniq[0]) return false;
+    if (!targets(d, 0) || !hid_owns(ctx) || !d->uniq[0]) return false;
     for (int i = 0; i < ctx->num_pads; i++)
         if (ctx->pads[i].hid_fd >= 0 && strcmp(ctx->pads[i].uniq, d->uniq) == 0) return true;
     return false;
@@ -779,7 +892,7 @@ static void hotplug_rescan(InputContext *ctx)
         while ((ent = readdir(dir)) != NULL) {
             if (strncmp(ent->d_name, "event", 5) != 0) continue;
             char path[64];
-            snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+            if (snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name) >= (int)sizeof(path)) continue;
             if (path_open(ctx, path)) continue;
             added += open_pad(ctx, path);
         }
@@ -811,11 +924,13 @@ static void menu_keys_check(InputContext *ctx)
         { CHIAKI_CONTROLLER_BUTTON_MOON,       SDLK_ESCAPE },
     };
     pthread_mutex_lock(&ctx->state_mutex);
-    uint32_t held = ctx->state.buttons;
+    uint32_t held = 0;
+    for (int i = 0; i < MAX_GAMEPADS; ++i) held |= ctx->seats[i].state.buttons;
     uint32_t pressed = held & ~ctx->menu_buttons;
     ctx->menu_buttons = held;
+    bool menu = ctx->menu_keys;
     pthread_mutex_unlock(&ctx->state_mutex);
-    if (!ctx->menu_keys)
+    if (!menu)
         return;
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
         if (!(pressed & map[i].button))
@@ -823,6 +938,7 @@ static void menu_keys_check(InputContext *ctx)
         SDL_Event ev;
         memset(&ev, 0, sizeof(ev));
         ev.type = SDL_KEYDOWN;
+        ev.key.windowID = INPUT_MENU_WINDOW;
         ev.key.state = SDL_PRESSED;
         ev.key.keysym.sym = map[i].key;
         SDL_PushEvent(&ev);
@@ -858,15 +974,14 @@ static void *evdev_reader(void *arg)
 
         // ── Check chord timeouts on every iteration (even if no events) ──────
         for (int i = 0; i < ctx->num_pads; i++) {
-            ChordState *ch = &ctx->pads[i].chord;
+            pthread_mutex_lock(&ctx->state_mutex);
+            GamepadDev *d = &ctx->pads[i];
+            ChordState *ch = &d->chord;
             if (ch->pending_btn && ms_elapsed(&ch->pending_ts) >= CHORD_WINDOW_MS) {
-                pthread_mutex_lock(&ctx->state_mutex);
-                chord_flush_pending(&ctx->state, ch);
-                ChiakiControllerState snap = ctx->state;
-                pthread_mutex_unlock(&ctx->state_mutex);
-                if (ctx->session)
-                    chiaki_session_set_controller_state(ctx->session, &snap);
+                chord_flush_pending(&ctx->seats[d->seat].state, ch);
+                publish_locked(ctx, d->seat);
             }
+            pthread_mutex_unlock(&ctx->state_mutex);
         }
 
         menu_keys_check(ctx);
@@ -887,34 +1002,38 @@ static void *evdev_reader(void *arg)
 
             struct input_event evs[32];
             ssize_t n = read(ctx->pads[i].fd, evs, sizeof(evs));
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EINTR) continue;
+            if (n <= 0) {
+                if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
                 app_log("[INPUT] Gamepad %s disconnected\n", ctx->pads[i].path);
                 hotplug_force_until = monotonic_us() + 10000000u;
                 if (!hotplug_force_until) hotplug_force_until = 1;
                 pthread_mutex_lock(&ctx->state_mutex);   // rumble writes use the fd
-                close(ctx->pads[i].fd);
-                ctx->pads[i].fd = -1;
-                ctx->pads[i].ff_rumble = false;
-                pthread_mutex_unlock(&ctx->state_mutex);
+                GamepadDev *lost = &ctx->pads[i];
+                Seat *seat = &ctx->seats[lost->seat];
                 pthread_mutex_lock(&ctx->out_mutex);
-                if (ctx->pads[i].hid_fd >= 0) { close(ctx->pads[i].hid_fd); ctx->pads[i].hid_fd = -1; }
+                for (int j = 0; j < ctx->num_pads; ++j) {
+                    GamepadDev *d = &ctx->pads[j];
+                    if (d != lost && (lost->kind != DEV_PAD || lost->seat != d->seat)) continue;
+                    if (d->fd >= 0) close(d->fd);
+                    if (d->hid_fd >= 0) close(d->hid_fd);
+                    d->fd = d->hid_fd = -1;
+                    d->ff_rumble = false;
+                    d->chord = (ChordState){0};
+                    touch_release_all(&seat->state, d);
+                }
                 pthread_mutex_unlock(&ctx->out_mutex);
-                if (ctx->pads[i].kind == DEV_MOTION) {
-                    pthread_mutex_lock(&ctx->state_mutex);
-                    motion_init(&ctx->motion);
-                    chiaki_orientation_tracker_apply_to_controller_state(&ctx->motion.tracker, &ctx->state);
-                    pthread_mutex_unlock(&ctx->state_mutex);
+                if (lost->kind == DEV_PAD) {
+                    chiaki_controller_state_set_idle(&seat->state);
+                    block_held(seat);
+                } else if (lost->kind == DEV_TOUCH) {
+                    seat->state.buttons &= ~CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
                 }
-                if (ctx->pads[i].kind == DEV_TOUCH) {
-                    pthread_mutex_lock(&ctx->state_mutex);
-                    touch_release_all(&ctx->state, &ctx->pads[i]);
-                    ctx->state.buttons &= ~CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
-                    ChiakiControllerState snap = ctx->state;
-                    pthread_mutex_unlock(&ctx->state_mutex);
-                    if (ctx->session)
-                        chiaki_session_set_controller_state(ctx->session, &snap);
+                if (lost->kind != DEV_TOUCH) {
+                    motion_init(&seat->motion);
+                    chiaki_orientation_tracker_apply_to_controller_state(&seat->motion.tracker, &seat->state);
                 }
+                publish_locked(ctx, lost->seat);
+                pthread_mutex_unlock(&ctx->state_mutex);
                 continue;
             }
             if (evdev_suppressed(ctx, &ctx->pads[i])) continue;
@@ -923,30 +1042,25 @@ static void *evdev_reader(void *arg)
                 bool changed = false;
                 pthread_mutex_lock(&ctx->state_mutex);
 
-                if (ctx->pads[i].kind == DEV_TOUCH)
-                    changed = apply_touch_event(&ctx->state, &ctx->pads[i], ev.type, ev.code, ev.value);
-                else if (ctx->pads[i].kind == DEV_MOTION)
-                    changed = apply_motion_event(&ctx->state, &ctx->pads[i], &ctx->motion, ev.type, ev.code, ev.value);
-                else if (ev.type == EV_KEY) { changed = apply_key_event(&ctx->state, &ctx->pads[i], ev.code, ev.value); }
-                else if (ev.type == EV_ABS) { apply_abs_event(&ctx->state, &ctx->pads[i], ev.code, ev.value); changed = true; }
-
-                ChiakiControllerState snap = ctx->state;
-                pthread_mutex_unlock(&ctx->state_mutex);
-
-                if (changed && ctx->session)
-                    chiaki_session_set_controller_state(ctx->session, &snap);
-
-                // Handle deferred tap release: button was tapped+released while
-                // still pending — we sent the press above, now immediately release.
-                if (ctx->pads[i].chord.tap_pending) {
-                    pthread_mutex_lock(&ctx->state_mutex);
-                    ctx->state.buttons &= ~ctx->pads[i].chord.tap_pending;
-                    ctx->pads[i].chord.tap_pending = 0;
-                    ChiakiControllerState snap2 = ctx->state;
-                    pthread_mutex_unlock(&ctx->state_mutex);
-                    if (ctx->session)
-                        chiaki_session_set_controller_state(ctx->session, &snap2);
+                GamepadDev *d = &ctx->pads[i];
+                Seat *seat = &ctx->seats[d->seat];
+                if (d->kind == DEV_TOUCH)
+                    changed = apply_touch_event(&seat->state, d, ev.type, ev.code, ev.value);
+                else if (d->kind == DEV_MOTION)
+                    changed = apply_motion_event(&seat->state, d, &seat->motion, ev.type, ev.code, ev.value);
+                else if (ev.type == EV_KEY)
+                    changed = apply_key_event(&seat->state, d, ev.code, ev.value);
+                else if (ev.type == EV_ABS) {
+                    apply_abs_event(&seat->state, d, ev.code, ev.value);
+                    changed = true;
                 }
+                if (changed) publish_locked(ctx, d->seat);
+                if (d->chord.tap_pending) {
+                    seat->state.buttons &= ~d->chord.tap_pending;
+                    d->chord.tap_pending = 0;
+                    publish_locked(ctx, d->seat);
+                }
+                pthread_mutex_unlock(&ctx->state_mutex);
             }
         }
     }
@@ -1024,7 +1138,7 @@ static void open_companions(InputContext *ctx)
     while ((ent = readdir(dir)) != NULL && ctx->num_pads < MAX_DEVS) {
         if (strncmp(ent->d_name, "event", 5) != 0) continue;
         char path[64];
-        snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+        if (snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name) >= (int)sizeof(path)) continue;
         if (path_open(ctx, path)) continue;
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
@@ -1032,14 +1146,14 @@ static void open_companions(InputContext *ctx)
         ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
         ioctl(fd, EVIOCGUNIQ(sizeof(uniq) - 1), uniq);
         DevKind kind = companion_kind(fd, name);
-        bool owner = false;
+        int owner = -1;
         for (int i = 0; i < ctx->num_pads && kind != DEV_PAD; i++)
             if (ctx->pads[i].kind == DEV_PAD && ctx->pads[i].sony_buttons && uniq[0] &&
                 strcmp(ctx->pads[i].uniq, uniq) == 0)
-                owner = true;
-        if (kind == DEV_PAD || !owner) { close(fd); continue; }
+                owner = ctx->pads[i].seat;
+        if (kind == DEV_PAD || owner < 0) { close(fd); continue; }
         bool have_motion = false;   // one motion source; several would fight over orientation
-        for (int i = 0; i < ctx->num_pads; i++) have_motion |= ctx->pads[i].kind == DEV_MOTION;
+        for (int i = 0; i < ctx->num_pads; i++) have_motion |= ctx->pads[i].kind == DEV_MOTION && ctx->pads[i].seat == owner;
         if (kind == DEV_MOTION && have_motion) {
             app_log("[INPUT] Skipping second motion node \"%s\" @ %s\n", name, path);
             close(fd); continue;
@@ -1059,6 +1173,7 @@ static void open_companions(InputContext *ctx)
         }
         int grab = ioctl(fd, EVIOCGRAB, 1);
         d->kind = kind;
+        d->seat = owner;
         snprintf(d->path, sizeof(d->path), "%s", path);
         snprintf(d->uniq, sizeof(d->uniq), "%s", uniq);
         touch_slots_init(d);
@@ -1094,7 +1209,7 @@ static int open_ds5_hidraw(const char *uniq, bool *enhanced)
     while (found < 0 && (ent = readdir(dir)) != NULL) {
         if (strncmp(ent->d_name, "hidraw", 6) != 0) continue;
         char p[64];
-        snprintf(p, sizeof(p), "/dev/%s", ent->d_name);
+        if (snprintf(p, sizeof(p), "/dev/%s", ent->d_name) >= (int)sizeof(p)) continue;
         seen++;
         int fd = open(p, O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) { app_log("[INPUT] hidraw %s: open read-write failed: %s\n", p, strerror(errno)); continue; }
@@ -1145,7 +1260,7 @@ static void open_gamepads(InputContext *ctx)
     while ((ent = readdir(dir)) != NULL && num_main < MAX_GAMEPADS) {
         if (strncmp(ent->d_name, "event", 5) != 0) continue;
         char path[64];
-        snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+        if (snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name) >= (int)sizeof(path)) continue;
         if (open_pad(ctx, path)) num_main++;
     }
     closedir(dir);
@@ -1176,6 +1291,11 @@ static bool open_pad(InputContext *ctx, const char *path)
     {
         GamepadDev *pad = &ctx->pads[ctx->num_pads];
         memset(pad, 0, sizeof(*pad));
+        // Do not give an unrelated replacement pad a guest's active session.
+        while (pad->seat < MAX_GAMEPADS &&
+               (available_locked(ctx, pad->seat) || (pad->seat && ctx->seats[pad->seat].session)))
+            pad->seat++;
+        if (pad->seat == MAX_GAMEPADS) { close(fd); return false; }
         pad->fd = -1;
         pad->hid_fd = -1;
         touch_slots_init(pad);
@@ -1271,13 +1391,18 @@ InputContext *input_init(void)
     InputContext *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
 
-    chiaki_controller_state_set_idle(&ctx->state);
-    motion_init(&ctx->motion);
+    for (int i = 0; i < MAX_GAMEPADS; ++i) {
+        chiaki_controller_state_set_idle(&ctx->seats[i].state);
+        motion_init(&ctx->seats[i].motion);
+        block_held(&ctx->seats[i]);
+    }
+    ctx->vibration = ctx->brightness = 100;
+    ctx->triggers = true;
     pthread_mutex_init(&ctx->state_mutex, NULL);
     pthread_mutex_init(&ctx->out_mutex, NULL);
     ctx->running = true;
     ctx->pad_mic_muted = -1;
-    ctx->session = NULL;
+
 
     open_gamepads(ctx);
     ds5_triggers_off(ctx);
@@ -1295,6 +1420,8 @@ static void ds5_rumble(InputContext *ctx, GamepadDev *d, uint8_t left, uint8_t r
 
 static void pad_rumble(InputContext *ctx, GamepadDev *d, uint8_t left, uint8_t right)
 {
+    left = left * ctx->vibration / 100;
+    right = right * ctx->vibration / 100;
     if (!ctx->rumble_logged && (left || right)) {
         ctx->rumble_logged = true;
         app_log("[INPUT] First rumble %u/%u on %s via %s\n", left, right, d->path,
@@ -1302,7 +1429,7 @@ static void pad_rumble(InputContext *ctx, GamepadDev *d, uint8_t left, uint8_t r
     }
     if (d->hid_fd >= 0) {   // DualSense: as SDL/chiaki-ng
         // Rumble emulation would switch true haptics off: none while haptics play.
-        if (ctx->bt_haptics && ds5_haptics_recent(ctx->bt_haptics, 250)) return;
+        if (targets(d, 0) && ctx->bt_haptics && ds5_haptics_recent(ctx->bt_haptics, 250)) return;
         ds5_rumble(ctx, d, left, right);
         d->rumble_mode = true;
         return;
@@ -1358,10 +1485,15 @@ static uint16_t haptics_strength(const uint8_t *buf, size_t size)
 
 void input_set_rumble(InputContext *ctx, uint8_t left, uint8_t right)
 {
-    if (!ctx) return;
+    input_seat_rumble(ctx, 0, left, right);
+}
+
+void input_seat_rumble(InputContext *ctx, int seat, uint8_t left, uint8_t right)
+{
+    if (!ctx || seat < 0 || seat >= MAX_GAMEPADS) return;
     pthread_mutex_lock(&ctx->state_mutex);
     for (int i = 0; i < ctx->num_pads; i++)
-        if (ctx->pads[i].kind == DEV_PAD)
+        if ((!seat || ctx->seats[seat].session) && ctx->pads[i].kind == DEV_PAD && targets(&ctx->pads[i], seat))
             pad_rumble(ctx, &ctx->pads[i], left, right);
     pthread_mutex_unlock(&ctx->state_mutex);
 }
@@ -1370,11 +1502,11 @@ void input_set_rumble(InputContext *ctx, uint8_t left, uint8_t right)
 enum { OUT_LIGHTBAR = 1, OUT_PLAYER = 2, OUT_TRIGGERS = 4, OUT_TRIGGERS_OFF = 8 };
 
 // Caller holds out_mutex.
-static void ds5_send_locked(InputContext *ctx, const uint8_t common[DS5_COMMON_SIZE], unsigned kind)
+static void ds5_send_locked(InputContext *ctx, int seat, const uint8_t common[DS5_COMMON_SIZE], unsigned kind)
 {
     for (int i = 0; i < ctx->num_pads; i++) {
         GamepadDev *d = &ctx->pads[i];
-        if (d->hid_fd < 0) continue;
+        if (d->hid_fd < 0 || (seat >= 0 && !targets(d, seat))) continue;
         uint8_t rep[DS5_BT_REPORT_SIZE];
         ds5_bt_report(rep, ctx->out_seq++, common);
         ssize_t w = write(d->hid_fd, rep, sizeof(rep));
@@ -1409,40 +1541,67 @@ static void ds5_rumble(InputContext *ctx, GamepadDev *d, uint8_t left, uint8_t r
     pthread_mutex_unlock(&ctx->out_mutex);
 }
 
-static void ds5_send(InputContext *ctx, const uint8_t common[DS5_COMMON_SIZE], unsigned kind)
+static void lightbar_locked(InputContext *ctx, int seat)
 {
-    pthread_mutex_lock(&ctx->out_mutex);
-    ds5_send_locked(ctx, common, kind);
-    pthread_mutex_unlock(&ctx->out_mutex);
+    uint8_t c[DS5_COMMON_SIZE] = {0};
+    const uint8_t *rgb = ctx->light[seat];
+    int level = ctx->brightness;
+    ds5_set_lightbar(c, rgb[0] * level / 100, rgb[1] * level / 100, rgb[2] * level / 100);
+    ds5_send_locked(ctx, seat, c, OUT_LIGHTBAR);
 }
 
 void input_set_lightbar(InputContext *ctx, uint8_t r, uint8_t g, uint8_t b)
 {
-    if (!ctx) return;
-    uint8_t c[DS5_COMMON_SIZE] = {0};
-    ds5_set_lightbar(c, r, g, b);
-    ds5_send(ctx, c, OUT_LIGHTBAR);
+    input_seat_lightbar(ctx, 0, r, g, b);
+}
+
+void input_seat_lightbar(InputContext *ctx, int seat, uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!ctx || seat < 0 || seat >= MAX_GAMEPADS) return;
+    pthread_mutex_lock(&ctx->out_mutex);
+    if (seat && !ctx->seats[seat].session) { pthread_mutex_unlock(&ctx->out_mutex); return; }
+    ctx->have_light[seat] = true;
+    ctx->light[seat][0] = r;
+    ctx->light[seat][1] = g;
+    ctx->light[seat][2] = b;
+    lightbar_locked(ctx, seat);
+    pthread_mutex_unlock(&ctx->out_mutex);
 }
 
 void input_set_player_index(InputContext *ctx, int player_index)
 {
-    if (!ctx) return;
+    input_seat_player_index(ctx, 0, player_index);
+}
+
+void input_seat_player_index(InputContext *ctx, int seat, int player_index)
+{
+    if (!ctx || seat < 0 || seat >= MAX_GAMEPADS) return;
     uint8_t c[DS5_COMMON_SIZE] = {0};
     ds5_set_player_lights(c, player_index);
-    ds5_send(ctx, c, OUT_PLAYER);
+    pthread_mutex_lock(&ctx->out_mutex);
+    if (!seat || ctx->seats[seat].session) ds5_send_locked(ctx, seat, c, OUT_PLAYER);
+    pthread_mutex_unlock(&ctx->out_mutex);
 }
 
 void input_set_triggers(InputContext *ctx, uint8_t type_left, const uint8_t left[10],
                         uint8_t type_right, const uint8_t right[10])
 {
-    if (!ctx) return;
+    input_seat_triggers(ctx, 0, type_left, left, type_right, right);
+}
+
+void input_seat_triggers(InputContext *ctx, int seat, uint8_t type_left, const uint8_t left[10],
+                         uint8_t type_right, const uint8_t right[10])
+{
+    if (!ctx || seat < 0 || seat >= MAX_GAMEPADS) return;
     uint8_t c[DS5_COMMON_SIZE] = {0};
     ds5_set_triggers(c, type_left, left, type_right, right);
     pthread_mutex_lock(&ctx->out_mutex);
-    if (!ctx->trig_valid || memcmp(ctx->trig_last, &c[DS5_TRIGGER_RIGHT], sizeof(ctx->trig_last)) != 0) {
-        memcpy(ctx->trig_last, &c[DS5_TRIGGER_RIGHT], sizeof(ctx->trig_last));
-        ctx->trig_valid = true;
-        ds5_send_locked(ctx, c, OUT_TRIGGERS);
+    uint8_t *last = ctx->trig_last[seat];
+    if ((!seat || ctx->seats[seat].session) && ctx->triggers && (!ctx->trig_valid[seat] ||
+        memcmp(last, &c[DS5_TRIGGER_RIGHT], sizeof(ctx->trig_last[seat])) != 0)) {
+        memcpy(last, &c[DS5_TRIGGER_RIGHT], sizeof(ctx->trig_last[seat]));
+        ctx->trig_valid[seat] = true;
+        ds5_send_locked(ctx, seat, c, OUT_TRIGGERS);
     }
     pthread_mutex_unlock(&ctx->out_mutex);
 }
@@ -1454,9 +1613,8 @@ static void ds5_triggers_off(InputContext *ctx)
     uint8_t c[DS5_COMMON_SIZE] = {0};
     ds5_set_triggers_off(c);
     pthread_mutex_lock(&ctx->out_mutex);
-    memcpy(ctx->trig_last, &c[DS5_TRIGGER_RIGHT], sizeof(ctx->trig_last));
-    ctx->trig_valid = true;
-    ds5_send_locked(ctx, c, OUT_TRIGGERS_OFF);
+    memset(ctx->trig_valid, 0, sizeof(ctx->trig_valid));
+    ds5_send_locked(ctx, -1, c, OUT_TRIGGERS_OFF);
     pthread_mutex_unlock(&ctx->out_mutex);
 }
 
@@ -1481,7 +1639,7 @@ bool input_mic_set_state(InputContext *ctx, bool stream, bool mute_led)
     ctx->mic_want_valid = true;
     for (int i = 0; i < ctx->num_pads; i++) {
         GamepadDev *d = &ctx->pads[i];
-        if (d->hid_fd < 0) continue;
+        if (d->hid_fd < 0 || !targets(d, 0)) continue;
         uint8_t rep[DS5_BT_REPORT_SIZE], mc[DS5_MIC_CONTROL_SIZE];
         ds5_bt_report(rep, ctx->out_seq++, c);
         ds5_mic_control_report(mc, ctx->out_seq++, stream);
@@ -1502,7 +1660,7 @@ bool input_has_dualsense_output(InputContext *ctx)
     if (!ctx) return false;
     bool any = false;
     pthread_mutex_lock(&ctx->out_mutex);
-    for (int i = 0; i < ctx->num_pads; i++) any |= ctx->pads[i].hid_fd >= 0;
+    for (int i = 0; i < ctx->num_pads; i++) any |= targets(&ctx->pads[i], 0) && ctx->pads[i].hid_fd >= 0;
     pthread_mutex_unlock(&ctx->out_mutex);
     return any;
 }
@@ -1527,7 +1685,7 @@ void input_haptics_frame(InputContext *ctx, const uint8_t *buf, size_t size)
     if (level != ctx->hap_sent) {
         ctx->hap_sent = level;
         for (int i = 0; i < ctx->num_pads; i++)
-            if (ctx->pads[i].kind == DEV_PAD && !(ctx->bt_haptics && ctx->pads[i].hid_fd >= 0))
+            if (ctx->pads[i].kind == DEV_PAD && targets(&ctx->pads[i], 0) && !(ctx->bt_haptics && ctx->pads[i].hid_fd >= 0))
                 pad_rumble(ctx, &ctx->pads[i], level, level);
     }
     pthread_mutex_unlock(&ctx->state_mutex);
@@ -1541,10 +1699,16 @@ static bool bt_haptics_send(void *user, const int8_t *samples, size_t len)
     bool silent = true, ok = false;
     for (size_t i = 0; i < len; i++) silent &= samples[i] == 0;
     pthread_mutex_lock(&ctx->out_mutex);
+    int8_t scaled[DS5_HAPTICS_BLOCK * 2];
+    if (len > sizeof(scaled)) { pthread_mutex_unlock(&ctx->out_mutex); return false; }
+    if (ctx->vibration != 100) {
+        for (size_t i = 0; i < len; ++i) scaled[i] = samples[i] * ctx->vibration / 100;
+        samples = scaled;
+    }
     uint8_t flags = DS5_HAPTICS_FLAGS | (ctx->mic_stream ? DS5_HAPTICS_FLAG_MIC : 0);
     for (int i = 0; i < ctx->num_pads; i++) {
         GamepadDev *d = &ctx->pads[i];
-        if (d->hid_fd < 0) continue;
+        if (d->hid_fd < 0 || !targets(d, 0)) continue;
         if (d->rumble_mode && !silent) {
             uint8_t c[DS5_COMMON_SIZE] = {0}, r31[DS5_BT_REPORT_SIZE];
             ds5_set_haptics_mode(c);
@@ -1599,7 +1763,7 @@ static void haptics_idle_check(InputContext *ctx)
         ctx->hap_sum = 0;
         ctx->hap_frames = 0;
         for (int i = 0; i < ctx->num_pads; i++)
-            if (ctx->pads[i].kind == DEV_PAD && !(ctx->bt_haptics && ctx->pads[i].hid_fd >= 0))
+            if (ctx->pads[i].kind == DEV_PAD && targets(&ctx->pads[i], 0) && !(ctx->bt_haptics && ctx->pads[i].hid_fd >= 0))
                 pad_rumble(ctx, &ctx->pads[i], 0, 0);
     }
     pthread_mutex_unlock(&ctx->state_mutex);
@@ -1608,14 +1772,124 @@ static void haptics_idle_check(InputContext *ctx)
 
 void input_set_menu_keys(InputContext *ctx, bool on)
 {
-    if (ctx)
-        ctx->menu_keys = on;
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->state_mutex);
+    ctx->menu_keys = on || ctx->paused;
+    pthread_mutex_unlock(&ctx->state_mutex);
+}
+
+static int percent(int v) { return v < 0 ? 0 : v > 100 ? 100 : v; }
+
+void input_set_tuning(InputContext *ctx, int vibration, bool triggers, int deadzone, int brightness)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->state_mutex);
+    pthread_mutex_lock(&ctx->out_mutex);
+    bool reset = ctx->triggers && !triggers;
+    bool stop = ctx->vibration != percent(vibration);
+    bool relight = ctx->brightness != percent(brightness);
+    ctx->vibration = percent(vibration);
+    ctx->deadzone = percent(deadzone);
+    ctx->brightness = percent(brightness);
+    ctx->triggers = triggers;
+    if (relight)
+        for (int i = 0; i < MAX_GAMEPADS; ++i)
+            if (ctx->have_light[i]) lightbar_locked(ctx, i);
+    pthread_mutex_unlock(&ctx->out_mutex);
+    if (stop) {
+        ctx->hap_sent = 0;
+        for (int i = 0; i < ctx->num_pads; ++i)
+            if (ctx->pads[i].kind == DEV_PAD) pad_rumble(ctx, &ctx->pads[i], 0, 0);
+    }
+    if (reset) ds5_triggers_off(ctx);
+    for (int i = 0; i < MAX_GAMEPADS; ++i)
+        if (ctx->seats[i].session) publish_locked(ctx, i);
+    pthread_mutex_unlock(&ctx->state_mutex);
+}
+
+static void suppress_pending(InputContext *ctx, int seat)
+{
+    for (int i = 0; i < ctx->num_pads; ++i)
+        if (ctx->pads[i].seat == seat) ctx->pads[i].chord.pending_btn = 0;
+    block_held(&ctx->seats[seat]);
+}
+
+void input_set_paused(InputContext *ctx, bool paused)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->state_mutex);
+    ctx->menu_keys = paused;
+    if (paused != ctx->paused) {
+        ctx->paused = paused;
+        ctx->remote = ctx->menu_buttons = 0;
+        for (int i = 0; i < MAX_GAMEPADS; ++i) {
+            ctx->menu_buttons |= ctx->seats[i].state.buttons;
+            if (paused) neutral_locked(ctx, i);
+            else suppress_pending(ctx, i);
+        }
+    }
+    pthread_mutex_unlock(&ctx->state_mutex);
+}
+
+bool input_seat_available(InputContext *ctx, int seat)
+{
+    if (!ctx || seat < 0 || seat >= MAX_GAMEPADS) return false;
+#ifndef CHIAKI_ENABLE_COUCH
+    if (seat) return false;
+#endif
+    pthread_mutex_lock(&ctx->state_mutex);
+    bool found = available_locked(ctx, seat);
+    pthread_mutex_unlock(&ctx->state_mutex);
+    return found;
+}
+
+bool input_set_seat_session(InputContext *ctx, int seat, ChiakiSession *session)
+{
+    if (!ctx || seat < 0 || seat >= MAX_GAMEPADS) return false;
+    if (!seat) { input_set_session(ctx, session); return true; }
+#ifndef CHIAKI_ENABLE_COUCH
+    return false;
+#else
+    pthread_mutex_lock(&ctx->state_mutex);
+    bool ok = !session || (ctx->seats[0].session == session && available_locked(ctx, seat));
+    Seat *s = &ctx->seats[seat];
+    if (ok && session != s->session) {
+        if (s->session) {
+            neutral_locked(ctx, seat);
+            for (int i = 0; i < ctx->num_pads; ++i)
+                if ((!seat || ctx->seats[seat].session) && ctx->pads[i].kind == DEV_PAD && targets(&ctx->pads[i], seat))
+                    pad_rumble(ctx, &ctx->pads[i], 0, 0);
+            uint8_t c[DS5_COMMON_SIZE] = {0};
+            ds5_set_triggers_off(c);
+            pthread_mutex_lock(&ctx->out_mutex);
+            ds5_send_locked(ctx, seat, c, OUT_TRIGGERS_OFF);
+            ctx->trig_valid[seat] = false;
+            ctx->have_light[seat] = false;
+        } else {
+            pthread_mutex_lock(&ctx->out_mutex);
+        }
+        // Gate late feedback on the same transition as input attachment.
+        s->session = session;
+        pthread_mutex_unlock(&ctx->out_mutex);
+        suppress_pending(ctx, seat);
+        if (session) neutral_locked(ctx, seat);
+    }
+    pthread_mutex_unlock(&ctx->state_mutex);
+    return ok;
+#endif
 }
 
 void input_set_session(InputContext *ctx, ChiakiSession *session)
 {
     if (!ctx) return;
     if (!session) {
+        for (int i = 1; i < MAX_GAMEPADS; ++i) input_set_seat_session(ctx, i, NULL);
+        pthread_mutex_lock(&ctx->state_mutex);
+        neutral_locked(ctx, 0);
+        ctx->seats[0].session = NULL;
+        ctx->paused = false;
+        ctx->remote = 0;
+        pthread_mutex_unlock(&ctx->state_mutex);
         if (ctx->bt_haptics) ds5_haptics_stop(ctx->bt_haptics);   // zero reports: actuators still
         if (ctx->mic_stream) input_mic_set_state(ctx, false, false);
         input_set_rumble(ctx, 0, 0);
@@ -1631,16 +1905,14 @@ void input_set_session(InputContext *ctx, ChiakiSession *session)
         pthread_mutex_lock(&ctx->state_mutex);
         for (int i = 0; i < ctx->num_pads; i++)
             if (ctx->pads[i].kind == DEV_TOUCH)
-                touch_release_all(&ctx->state, &ctx->pads[i]);
+                touch_release_all(&ctx->seats[ctx->pads[i].seat].state, &ctx->pads[i]);
         pthread_mutex_unlock(&ctx->state_mutex);
-    }
-    ctx->session = session;
-    if (session) {
-        // A new session starts from idle: send what is held down now.
+    } else {
         pthread_mutex_lock(&ctx->state_mutex);
-        ChiakiControllerState snap = ctx->state;
+        ctx->seats[0].session = session;
+        for (int i = 0; i < MAX_GAMEPADS; ++i) suppress_pending(ctx, i);
+        publish_locked(ctx, 0);
         pthread_mutex_unlock(&ctx->state_mutex);
-        chiaki_session_set_controller_state(session, &snap);
     }
 }
 
@@ -1669,14 +1941,12 @@ void input_motion_reset(InputContext *ctx)
 {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->state_mutex);
-    motion_reset(&ctx->state, &ctx->motion);
-    ChiakiControllerState snap = ctx->state;
+    motion_reset(&ctx->seats[0].state, &ctx->seats[0].motion);
+    publish_locked(ctx, 0);
     pthread_mutex_unlock(&ctx->state_mutex);
-    if (ctx->session)
-        chiaki_session_set_controller_state(ctx->session, &snap);
 }
 
-// ── TV remote handler (SDL keyboard events only) ───────────────────────────────
+// ── TV remote// ── TV remote handler (SDL keyboard events only) ───────────────────────────────
 // Gamepad events are handled entirely in evdev_reader() above.
 // This function only processes SDL_KEYDOWN/KEYUP from the TV remote.
 // WEBOS_KEY_BACK is intentionally absent — it exits the app (handled in main.c).
@@ -1701,10 +1971,11 @@ void input_handle_event(SDL_Event *ev, InputContext *ctx, ChiakiSession *session
     else return;
 
     pthread_mutex_lock(&ctx->state_mutex);
-    if (pressed) ctx->state.buttons |= btn;
-    else         ctx->state.buttons &= ~btn;
-    ChiakiControllerState snap = ctx->state;
+    if (!ctx->paused && session == ctx->seats[0].session &&
+        ev->key.windowID != INPUT_MENU_WINDOW && !ev->key.repeat) {
+        if (pressed) ctx->remote |= btn;
+        else         ctx->remote &= ~btn;
+        publish_locked(ctx, 0);
+    }
     pthread_mutex_unlock(&ctx->state_mutex);
-
-    chiaki_session_set_controller_state(session, &snap);
 }

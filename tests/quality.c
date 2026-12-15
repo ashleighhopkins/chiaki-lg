@@ -6,11 +6,21 @@
 #include <string.h>
 
 static unsigned videos, audios, reports;
+ChiakiFrameProcessorFlushResult __real_chiaki_frame_processor_flush(ChiakiFrameProcessor *p,
+                                                                    uint8_t **frame, size_t *n)
+{
+    (void)p;
+    (void)frame;
+    return *n ? CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS
+              : CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
+}
+ChiakiFrameProcessorFlushResult __wrap_chiaki_frame_processor_flush(ChiakiFrameProcessor *, uint8_t **,
+                                                                    size_t *);
 static ChiakiTakionCongestionPacket last;
 void __real_chiaki_video_receiver_av_packet(ChiakiVideoReceiver *r, ChiakiTakionAVPacket *p)
 {
     (void)r;
-    (void)p;
+    assert(quality_dynamic_range() == p->dynamic_range_flag);
     videos++;
 }
 void __real_chiaki_audio_receiver_av_packet(ChiakiAudioReceiver *r, ChiakiTakionAVPacket *p)
@@ -97,6 +107,27 @@ static void feed(int ticks, int missing)
 int main(void)
 {
     counters();
+    ChiakiVideoReceiver receiver = {.profiles_count = 2, .frame_index_cur = -1};
+    receiver.profiles[0].width = 1920;
+    receiver.profiles[0].height = 1080;
+    receiver.profiles[1].width = 1280;
+    receiver.profiles[1].height = 720;
+    ChiakiTakionAVPacket sample = {.is_video = true, .dynamic_range_flag = true};
+    quality_begin(false, 2160, 15000, 0.05);
+    __wrap_chiaki_video_receiver_av_packet(&receiver, &sample);
+    assert(!quality_dynamic_range() && quality_read().stream_height == 1080);
+    sample.adaptive_stream_index = 1;
+    __wrap_chiaki_video_receiver_av_packet(&receiver, &sample);
+    sample.adaptive_stream_index = 8;
+    __wrap_chiaki_video_receiver_av_packet(&receiver, &sample);
+    assert(quality_read().stream_height == 720 && quality_read().stream_width == 1280);
+    puts("PASS negotiated resolution, profile switch and HDR packet scope");
+    size_t bytes = 1;
+    __wrap_chiaki_frame_processor_flush(NULL, NULL, &bytes);
+    bytes = 0;
+    __wrap_chiaki_frame_processor_flush(NULL, NULL, &bytes);
+    assert(quality_read().repaired == 1 && quality_read().unrecovered == 1);
+    videos = 0;
     ChiakiTakionCongestionPacket packet = {.received = 123, .lost = 9};
     ChiakiTakionAVPacket audio = {.is_haptics = true, .frame_index = 99};
     quality_begin(false, 1080, 25000, 0.05);

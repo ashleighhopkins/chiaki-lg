@@ -45,7 +45,7 @@ static const int FPS_OPTIONS[] = {30, 60};
 static const int BITRATE_OPTIONS[] = {5000, 10000, 15000, 25000, 35000, 45000, 0};
 enum { AUTO_BITRATE = SDL_arraysize(BITRATE_OPTIONS) - 1 };
 static const char *CODEC_OPTIONS[] = {"h264", "h265", "h265_hdr"};
-static const char *CODEC_LABELS[] = {"H.264 (AVC)", "H.265 (HEVC)", "H.265 HDR"};
+static const char *CODEC_LABELS[] = {"H.264 (AVC)", "H.265 (HEVC)", "HEVC · HDR Auto"};
 static const char *LOG_LEVEL_STRS[] = {"off", "error", "warning", "info", "verbose", "debug"};
 static const char *LOG_LEVEL_LABELS[] = {"Off", "Error", "Warning", "Info", "Verbose", "Debug"};
 
@@ -139,6 +139,8 @@ static int ui_find_log_level_idx(const AppConfig *cfg)
 
 #include "paint.h"
 #include "library.h"
+#include "library_ui.h"
+#include "setup_flow.h"
 #define PIN_DIGITS 4
 static SDL_Keycode menu_key(SDL_Event e)
 {
@@ -185,7 +187,8 @@ static void ui_render_settings_screen(SDL_Renderer *r, const AppConfig *cfg, int
     char rate[32], bitrate[32];
     snprintf(rate, sizeof(rate), "%d fps", FPS_OPTIONS[fps]);
     if (br == AUTO_BITRATE) {
-        int next = quality_start(RES_OPTIONS[res].h, cfg->auto_next_kbps, cfg->auto_sample_time, time(NULL));
+        int next =
+            quality_start(RES_OPTIONS[res].h, cfg->auto_next_kbps, cfg->auto_sample_time, time(NULL));
         snprintf(bitrate, sizeof(bitrate), "Auto · %d Mbps", next / 1000);
     } else {
         snprintf(bitrate, sizeof(bitrate), "%d Mbps", BITRATE_OPTIONS[br] / 1000);
@@ -214,9 +217,14 @@ static void ui_render_settings_screen(SDL_Renderer *r, const AppConfig *cfg, int
     }
     const char *help = "↑ ↓   Choose a setting        ← →   Change        Back   Return";
     if (focus == SET_BITRATE)
-        help = br == AUTO_BITRATE
-            ? "Live feedback • Target updates on reconnect • OK returns to manual"
-            : "OK   Use Auto        ← →   Choose a bitrate        Back   Return";
+        help = br == AUTO_BITRATE ? "Live feedback • Target updates on reconnect • OK returns to manual"
+                                  : "OK   Use Auto        ← →   Choose a bitrate        Back   Return";
+    if (focus == SET_CODEC)
+        help = !cfg->ps5    ? "PS4 streams use H.264."
+               : codec == 2 ? "HDR Auto follows the PS5 signal. Unsupported video falls back to SDR."
+                            : "Choose HEVC · HDR Auto to use HDR with supported games.";
+    if (focus == SET_RESOLUTION)
+        help = "Requested size only. Press Up during play to see the received resolution.";
     label(r, 360, 973, 1350, 28, MUTED, help);
 }
 
@@ -518,7 +526,8 @@ static void ui_apply_settings_indices(AppConfig *cfg, int res_idx, int fps_idx, 
     cfg->video_width = RES_OPTIONS[res_idx].w;
     cfg->video_height = RES_OPTIONS[res_idx].h;
     cfg->video_fps = FPS_OPTIONS[fps_idx];
-    if (!cfg->auto_bitrate) cfg->video_bitrate = BITRATE_OPTIONS[br_idx];
+    if (!cfg->auto_bitrate)
+        cfg->video_bitrate = BITRATE_OPTIONS[br_idx];
     ui_set_codec(cfg, CODEC_OPTIONS[codec_idx]);
     cfg->log_level = ui_log_level_from_string(LOG_LEVEL_STRS[log_idx]);
 }
@@ -578,7 +587,8 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg, const char *
                         changed = true;
                     } else if (focus == SET_BITRATE) {
                         if (ok(sym)) {
-                            if (ev.key.repeat) continue;
+                            if (ev.key.repeat)
+                                continue;
                             br_idx = cfg->auto_bitrate ? ui_manual_bitrate_idx(cfg) : AUTO_BITRATE;
                         } else {
                             n = (int)SDL_arraysize(BITRATE_OPTIONS);
@@ -666,7 +676,21 @@ static void ui_run_settings(SDL_Renderer *renderer, AppConfig *cfg, const char *
     }
 }
 
-enum { PLAY, SETTINGS, SETUP, ACCOUNT, PROFILE, GAMES, ADDRESS, IMPORT, EDIT, LOGIN, START };
+enum {
+    PLAY,
+    SETTINGS,
+    SETUP,
+    INTERNET,
+    ACCOUNT,
+    PROFILE,
+    GAMES,
+    ADDRESS,
+    IMPORT,
+    EDIT,
+    LOGIN,
+    START,
+    LIBRARY
+};
 typedef struct {
     int focus, person, game, key;
     char address[64], notice[256];
@@ -761,6 +785,14 @@ static void home_screen(SDL_Renderer *r, const AppConfig *cfg, const Home *h, co
     button(r, 342, 433, 190, 74, "▶   Play", f == PLAY);
     button(r, 556, 433, 191, 74, "Settings", f == SETTINGS);
     button(r, 771, 433, 171, 74, "Setup", f == SETUP);
+    if (cfg->ps5)
+        button(r, 966, 433, 187, 74, "Internet", f == INTERNET);
+    if (l->installed_count) {
+        char title[48];
+        snprintf(title, sizeof(title), "All games  ·  %d", l->installed_count);
+        button(r, l->count ? 995 : 936, l->count ? 568 : 800, 388, l->count ? 56 : 82, title,
+               f == LIBRARY);
+    }
     if (l->count) {
         label(r, 104, 570, 1100, 34, WHITE, "Recently played");
         button(r, 1420, 568, 396, 56, l->persistent ? "Refresh games" : "Stay signed in", f == ACCOUNT);
@@ -815,16 +847,27 @@ static void move_focus(Home *h, const AppConfig *cfg, const Library *l, int dx, 
             h->person = SDL_clamp(h->person + dx, 0, cfg->profile_count - 1);
         if (dy > 0)
             h->focus = PLAY;
-    } else if (f <= SETUP) {
+    } else if (f <= INTERNET) {
         if (dx)
-            h->focus = SDL_clamp(f + dx, PLAY, SETUP);
+            h->focus = SDL_clamp(f + dx, PLAY, cfg->ps5 ? INTERNET : SETUP);
         if (dy < 0 && cfg->profile_count) {
             h->person = cfg->profile;
             h->focus = PROFILE;
         }
         if (dy > 0)
-            h->focus = l->count && f != SETUP ? GAMES : ACCOUNT;
+            h->focus = f == SETTINGS && l->installed_count ? LIBRARY
+                       : l->count && f != SETUP            ? GAMES
+                                                           : ACCOUNT;
+    } else if (f == LIBRARY) {
+        if (dy < 0)
+            h->focus = SETTINGS;
+        if (dy > 0 && l->count)
+            h->focus = GAMES;
+        if (dx)
+            h->focus = ACCOUNT;
     } else if (f == ACCOUNT) {
+        if (dx && l->installed_count)
+            h->focus = LIBRARY;
         if (dy < 0)
             h->focus = l->count ? SETUP : PLAY;
         if (dy > 0 && l->count)
@@ -832,16 +875,15 @@ static void move_focus(Home *h, const AppConfig *cfg, const Library *l, int dx, 
     } else if (f == GAMES) {
         h->game = SDL_clamp(h->game + dx, 0, l->count - 1);
         if (dy < 0)
-            h->focus = h->game >= 4 ? ACCOUNT : PLAY;
+            h->focus = h->game >= 4 ? ACCOUNT : h->game >= 2 && l->installed_count ? LIBRARY : PLAY;
     }
 }
 
 static bool connect_profile(AppConfig *cfg, const char *path, Home *h)
 {
     if (!ui_valid_ipv4(h->address) || !ui_has_keys(cfg)) {
-        h->focus = ui_valid_ipv4(h->address) ? IMPORT : ADDRESS;
-        SDL_strlcpy(h->notice, "Set up the console and import a registration first.",
-                    sizeof(h->notice));
+        h->focus = SETUP;
+        SDL_strlcpy(h->notice, "Choose Setup to pair this console.", sizeof(h->notice));
         return false;
     }
     if (!save_console(path, h->address, cfg)) {
@@ -850,6 +892,43 @@ static bool connect_profile(AppConfig *cfg, const char *path, Home *h)
     }
     ui_reload_cfg(cfg, path);
     return ui_has_keys(cfg) && cfg->host && !strcmp(cfg->host, h->address);
+}
+
+static void render_internet(SDL_Renderer *r, bool confirm)
+{
+    background(r);
+    box(r, 254, 171, 1412, 738, 32, PANEL, 255);
+    label(r, 332, 247, 1230, 48, WHITE, "Internet Remote Play");
+    label(r, 332, 364, 1210, 32, LIME, "Connect to this PS5 through PlayStation Network");
+    label(r, 332, 451, 1230, 28, WHITE,
+          "To find a route, the TV sends network address checks to Moonlight and Google.");
+    label(r, 332, 516, 1230, 28, MUTED, "Only network routing data is sent to these STUN servers.");
+    label(r, 332, 578, 1230, 28, MUTED,
+          "Your next normal Play or automatic connection stays on the home network.");
+    button(r, 332, 722, 446, 82, "Cancel", !confirm);
+    button(r, 808, 722, 676, 82, "Allow and connect once", confirm);
+}
+
+static int confirm_internet(SDL_Renderer *r)
+{
+    bool confirm = false;
+    for (;;) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            SDL_Keycode k = menu_key(e);
+            if (e.type == SDL_QUIT || k == SDLK_AC_HOME)
+                return -1;
+            if (back(k))
+                return 0;
+            if (k == SDLK_LEFT || k == SDLK_RIGHT)
+                confirm = k == SDLK_RIGHT;
+            if (ok(k) && !(e.type == SDL_KEYDOWN && e.key.repeat))
+                return confirm ? 1 : 0;
+        }
+        render_internet(r, confirm);
+        SDL_RenderPresent(r);
+        SDL_Delay(16);
+    }
 }
 
 UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, ChiakiLog *log,
@@ -863,7 +942,7 @@ UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, 
     if (notice)
         SDL_strlcpy(h.notice, notice, sizeof(h.notice));
     if (!ui_valid_ipv4(h.address) || !ui_has_keys(cfg))
-        h.focus = cfg->profile_count > 1 ? PROFILE : ADDRESS;
+        h.focus = cfg->profile_count > 1 ? PROFILE : SETUP;
     if (cfg->last_profile_changed)
         strcpy(h.notice, "Profiles changed. Choose who will play.");
     bool pending = !used && cfg->auto_connect && !cfg->last_profile_changed && h.focus == PLAY;
@@ -872,12 +951,16 @@ UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, 
     Library l = {0};
     library_open(&l, cfg, path);
     UIResult result = UI_RESULT_QUIT;
+    cfg->internet_once = false;
+    cfg->internet_duid[0] = 0;
     bool suppress = false;
     for (;;) {
         library_update(&l, r, cfg);
         if (h.focus == LOGIN && l.persistent)
             h.focus = PLAY;
 
+        if (!l.installed_count && h.focus == LIBRARY)
+            h.focus = PLAY;
         if (!l.count && (h.focus == GAMES || h.focus == START))
             h.focus = PLAY;
         if (h.game >= l.count)
@@ -909,6 +992,8 @@ UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, 
                     } else {
                         l.connect = false;
                         l.message[0] = 0;
+                        if (l.installed)
+                            library_browse(&l, false, 0, "");
                     }
                     h.focus = PLAY;
                 }
@@ -974,6 +1059,27 @@ UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, 
                     goto done;
                 }
                 break;
+            case INTERNET: {
+                if (!cfg->ps5 || !cfg->psn_refresh_token || !l.signed_in) {
+                    strcpy(h.notice, "Sign in to this PS5 profile before using Internet Play.");
+                    break;
+                }
+                if (!l.duid[0]) {
+                    strcpy(h.notice,
+                           "Match your PS5 on the home network first. Wait for the game list.");
+                    break;
+                }
+                int answer = confirm_internet(r);
+                if (answer < 0)
+                    goto done;
+                if (answer && connect_profile(cfg, path, &h)) {
+                    cfg->internet_once = true;
+                    SDL_strlcpy(cfg->internet_duid, l.duid, sizeof(cfg->internet_duid));
+                    result = UI_RESULT_CONNECT;
+                    goto done;
+                }
+                break;
+            }
             case PROFILE:
                 library_close(&l);
                 config_use_profile(cfg, h.person);
@@ -990,9 +1096,41 @@ UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, 
                 }
                 break;
             }
-            case SETUP:
-                h.focus = ADDRESS;
+            case SETUP: {
+                library_close(&l);
+                SetupAction action = setup_run(r, cfg, path);
+                if (action == SETUP_QUIT)
+                    goto done;
+                h.focus = action == SETUP_IMPORT ? ADDRESS : SETUP;
+                if (action == SETUP_SAVED) {
+                    AppConfig next;
+                    if (!config_load(&next, path)) {
+                        config_free(cfg);
+                        *cfg = next;
+                        h = (Home){.person = cfg->profile, .focus = PLAY};
+                        SDL_strlcpy(h.address, cfg->host ? cfg->host : "", sizeof(h.address));
+                        strcpy(h.notice, "Console ready. Choose Play to connect.");
+                    } else
+                        strcpy(h.notice, "Could not reload the console settings.");
+                } else if (action == SETUP_FAILED)
+                    strcpy(h.notice, "Could not save the pairing. Existing profiles were kept.");
+                library_open(&l, cfg, path);
                 break;
+            }
+            case LIBRARY: {
+                int selected = library_grid(r, &l, cfg);
+                if (selected == -2)
+                    goto done;
+                if (selected >= 0 && selected < l.count) {
+                    h.game = selected;
+                    h.focus = START;
+                    library_request(&l, selected);
+                } else {
+                    h.game = 0;
+                    h.focus = LIBRARY;
+                }
+                break;
+            }
             case ADDRESS:
                 h.focus = EDIT;
                 h.key = 0;
@@ -1003,31 +1141,31 @@ UIResult ui_run_registration(SDL_Renderer *r, AppConfig *cfg, const char *path, 
                     h.focus = ADDRESS;
                     break;
                 }
-                if (!save_console(path, h.address, NULL)) {
-                    strcpy(h.notice, "Could not save address.");
-                    break;
-                }
+                library_close(&l);
                 char ini[512];
                 ui_build_ini_path(path, ini, sizeof(ini));
-                ChiakiImportResult rc = config_try_import_chiaki_ini(ini, path);
+                ChiakiImportResult rc = config_try_import_chiaki_ini(ini, path, h.address);
                 if (rc == CI_SUCCESS || rc == CI_SUCCESS_NEEDS_HOST) {
-                    library_close(&l);
-                    ui_reload_cfg(cfg, path);
-                    config_use_profile(cfg, 0);
-                    library_open(&l, cfg, path);
-                    h.focus = PLAY;
-                    strcpy(h.notice, "Registration imported.");
+                    AppConfig imported;
+                    if (!config_load(&imported, path)) {
+                        config_free(cfg);
+                        *cfg=imported;
+                        h.person=cfg->profile;
+                        h.focus=PLAY;
+                        strcpy(h.notice, "Registration imported.");
+                    } else strcpy(h.notice, "Could not load the saved registration.");
                 } else
                     strcpy(h.notice, rc == CI_FILE_NOT_FOUND
                                          ? "Copy chiaki-ng-Default.ini to the TV first."
                                      : rc == CI_PARSE_ERROR ? "Invalid registration file."
                                                             : "Unable to save registration.");
+                library_open(&l, cfg, path);
                 break;
             }
             case ACCOUNT:
                 if (!ui_has_keys(cfg)) {
-                    h.focus = IMPORT;
-                    strcpy(h.notice, "Import a profile before signing in.");
+                    h.focus = SETUP;
+                    strcpy(h.notice, "Choose Setup to add your first player.");
                     break;
                 }
                 if (!cfg->ps5) {

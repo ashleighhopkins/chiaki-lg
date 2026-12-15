@@ -23,6 +23,7 @@ typedef struct StreamStatsCounters
     // Optional latency reported by SS4S video backend (ms). Updated from the main thread.
     // -1 means unknown/unavailable.
     atomic_int video_latency_ms;
+    atomic_uint protocol, initial_rtt_us;
 } StreamStatsCounters;
 
 extern StreamStatsCounters g_stream_stats;
@@ -31,10 +32,16 @@ void stats_reset(StreamStatsCounters *c);
 void stats_set_video_format(StreamStatsCounters *c, int w, int h, int fps, int codec);
 
 // Overlay state (main thread only)
+#define STATS_HISTORY 60
 typedef struct StatsOverlay
 {
     bool enabled;
     bool automatic;
+    bool inspecting;
+    int history_count, history_pos;
+    unsigned repaired, unrecovered;
+    char picture[128], transport[180];
+    float history[STATS_HISTORY][4];
 
     uint32_t last_sample_ms;
     uint64_t last_video_bytes;

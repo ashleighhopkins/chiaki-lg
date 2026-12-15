@@ -9,6 +9,8 @@ typedef struct {
 typedef struct {
     int requested_kbps, next_kbps;
     unsigned loss_per_mille, samples;
+    unsigned stream_width, stream_height;
+    unsigned repaired, unrecovered, jitter_us, intervals;
 } QualityReading;
 
 typedef struct {
@@ -31,3 +33,4 @@ QualityReport quality_report(Quality *q);
 
 void quality_begin(bool enabled, int height, int requested, double limit);
 QualityReading quality_read(void);
+bool quality_dynamic_range(void);

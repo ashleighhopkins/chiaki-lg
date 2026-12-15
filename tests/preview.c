@@ -1,6 +1,8 @@
 #include <assert.h>
 #include <sys/stat.h>
 #include "../src/ui.c"
+#include "../src/stream_menu.h"
+#include "../src/pairing_ui.h"
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -14,6 +16,16 @@
 #include "../src/library.c"
 #undef socket
 #undef curl_multi_perform
+UIResult ui_pair_console(SDL_Renderer *r, const char *id, const char *host, const char *label,
+                         PairingResult *out)
+{
+    (void)r;
+    (void)id;
+    (void)host;
+    (void)label;
+    (void)out;
+    abort();
+}
 static int starts, polls, downloads;
 static bool refused;
 Response library_http(Worker *w, const char *url, const char *body, const char *bearer)
@@ -286,6 +298,7 @@ static void check_library(void)
     assert(!receive("x", 1, 4194305, &res));
     json_object_put(dev);
     json_object_put(games);
+    free(w.catalog);
     SDL_DestroyMutex(w.lock);
 }
 
@@ -306,6 +319,61 @@ static int drive(void *unused)
     send_key(SDLK_RETURN);
     send_key(SDLK_RETURN);
     return 0;
+}
+
+static void check_import(void)
+{
+    char dir[] = "build-webos/import-test.XXXXXX";
+    assert(mkdtemp(dir));
+    char ini[160], path[160], done[180];
+    snprintf(ini, sizeof(ini), "%s/fixture.ini", dir);
+    snprintf(done, sizeof(done), "%s.imported", ini);
+    snprintf(path, sizeof(path), "%s/fixture.json", dir);
+    AppConfig cfg;
+    assert(!config_load(&cfg, path));
+    config_free(&cfg);
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(ini, "w");
+        assert(f);
+        fprintf(
+            f,
+            "[settings]\npsn_account_id=%s\n[registered_hosts]\n1\\rp_regist_key=@ByteArray(12345678)\n"
+            "1\\rp_key=@ByteArray(abcdefghijklmnop)\n1\\server_mac=@ByteArray(ABCDEF)\n",
+            i ? "AgAAAAAAAAA=" : "AQAAAAAAAAA=");
+        fclose(f);
+        assert(config_try_import_chiaki_ini(ini, path, "192.0.2.3") == CI_SUCCESS);
+        assert(!config_load(&cfg, path) && cfg.profile_count == i + 1 && cfg.profile == i);
+        assert(!strcmp(cfg.profiles[0].psn_account_id_b64, "AQAAAAAAAAA="));
+        config_free(&cfg);
+    }
+    json_object *before = json_object_from_file(path);
+    FILE *f = fopen(ini, "w");
+    assert(f);
+    fputs("[settings]\npsn_account_id=invalid\n", f);
+    fclose(f);
+    assert(config_try_import_chiaki_ini(ini, path, "192.0.2.4") == CI_PARSE_ERROR);
+    json_object *after = json_object_from_file(path);
+    assert(json_object_equal(before, after));
+    json_object_put(before);
+    json_object_put(after);
+    unlink(path);
+    unlink(ini);
+    unlink(done);
+    rmdir(dir);
+    puts("PASS legacy imports retain existing players and roll back on parse failure");
+}
+
+static void check_route_consent(void)
+{
+    send_key(SDLK_RETURN);
+    assert(confirm_internet(r) == 0);
+    send_key(SDLK_RIGHT);
+    send_key(SDLK_ESCAPE);
+    assert(confirm_internet(r) == 0);
+    send_key(SDLK_RIGHT);
+    send_key(SDLK_RETURN);
+    assert(confirm_internet(r) == 1);
+    puts("PASS Internet Play defaults to Cancel and requires an explicit choice");
 }
 static void check_launcher(void)
 {
@@ -361,6 +429,61 @@ static void check_launcher(void)
     config_free(&cfg);
     unlink(path);
 }
+static void check_panel(void)
+{
+    AppConfig cfg = {.vibration = 100, .brightness = 100, .trigger_effects = true};
+    StreamMenu m;
+    StatsOverlay o = {
+        .fps = 59.94f, .repaired = 18, .unrecovered = 2, .history_count = 60, .history_pos = 0};
+    COPY(o.picture, "Received 1920x1080  HEVC HDR10   •   Requested 3840x2160 at 60 fps");
+    COPY(o.transport, "Takion 20   •   Setup RTT 4.2 ms   •   Auto next 15 Mbps");
+    for (int i = 0; i < 60; i++) {
+        o.history[i][0] = 8 + 4 * sin(i / 5.0) + 2 * cos(i / 1.3);
+        o.history[i][1] = (i == 39 || i == 41) ? 2.6 : 0.15;
+        o.history[i][2] = 2.0 + sin(i / 2.0);
+        o.history[i][3] = 5.0 + sin(i / 3.0);
+    }
+    stream_menu_open(&m, true, true);
+    assert(stream_menu_pointer(&m, 1200, 750, true) == SDLK_RETURN);
+    assert(stream_menu_key(&m, &cfg, SDLK_RETURN, false) == MENU_SEATS && m.page == MENU_PLAYERS);
+    stream_menu_open(&m, true, true);
+    m.mic = 0;
+    assert(stream_menu_key(&m, &cfg, SDLK_RETURN, true) == MENU_NONE);
+    assert(stream_menu_key(&m, &cfg, SDLK_ESCAPE, false) == MENU_RESUME);
+    stream();
+    stream_menu_render(r, &m, &cfg, &o);
+    snap("controls");
+    stream_menu_open(&m, true, false);
+    for (int i = 0; i < 4; i++)
+        stream_menu_key(&m, &cfg, SDLK_DOWN, false);
+    assert(stream_menu_key(&m, &cfg, SDLK_RETURN, false) == MENU_NONE && m.page == MENU_PAD);
+    assert(stream_menu_key(&m, &cfg, SDLK_LEFT, false) == MENU_ADJUST && cfg.vibration == 90);
+    stream();
+    stream_menu_render(r, &m, &cfg, &o);
+    snap("tuning");
+    assert(stream_menu_key(&m, &cfg, SDLK_ESCAPE, false) == MENU_SAVE);
+    m.dirty = false;
+    stream_menu_key(&m, &cfg, SDLK_DOWN, false);
+    stream_menu_key(&m, &cfg, SDLK_RETURN, false);
+    assert(m.page == MENU_GRAPH && stream_menu_key(&m, &cfg, SDLK_RETURN, false) == MENU_STATS);
+    stream();
+    stream_menu_render(r, &m, &cfg, &o);
+    snap("diagnostics");
+    stream_menu_key(&m, &cfg, SDLK_ESCAPE, false);
+    stream_menu_key(&m, &cfg, SDLK_DOWN, false);
+    stream_menu_key(&m, &cfg, SDLK_RETURN, false);
+    assert(m.page == MENU_END && m.row == 0);
+    stream();
+    stream_menu_render(r, &m, &cfg, &o);
+    snap("end");
+    assert(stream_menu_key(&m, &cfg, SDLK_RETURN, false) == MENU_NONE && m.page == MENU_ROOT);
+    stream_menu_key(&m, &cfg, SDLK_RETURN, false);
+    stream_menu_key(&m, &cfg, SDLK_DOWN, false);
+    assert(stream_menu_key(&m, &cfg, SDLK_RETURN, false) == MENU_DISCONNECT);
+    stream_menu_key(&m, &cfg, SDLK_DOWN, false);
+    assert(stream_menu_key(&m, &cfg, SDLK_RETURN, false) == MENU_SLEEP);
+    puts("PASS stream controls, tuning, diagnostics, cancel and explicit power choice");
+}
 int main(void)
 {
     assert(!SDL_Init(SDL_INIT_TIMER | SDL_INIT_EVENTS));
@@ -369,7 +492,10 @@ int main(void)
     canvas = SDL_CreateRGBSurfaceWithFormat(0, 1920, 1080, 32, SDL_PIXELFORMAT_ARGB8888);
     r = SDL_CreateSoftwareRenderer(canvas);
     assert(r);
+    check_import();
+    check_route_consent();
     check_launcher();
+    check_panel();
     AppProfile profiles[] = {{.name = "Morgan"}, {.name = "Alex"}};
     AppConfig cfg = {
         .profiles = profiles, .profile_count = 2, .ps5 = true, .wakeup = true, .hw_decode = true};
@@ -378,6 +504,10 @@ int main(void)
     l.unavailable = false;
     home_screen(r, &cfg, &h, &l);
     snap("home");
+    setup_render(r, &cfg, 0, 1);
+    snap("setup-options");
+    render_internet(r, false);
+    snap("internet");
     strcpy(h.notice, "Connecting in 5 s     •     Press any button to cancel");
     home_screen(r, &cfg, &h, &l);
     snap("countdown");
@@ -405,6 +535,8 @@ int main(void)
     snap("address");
     ui_render_settings_screen(r, &cfg, SET_CODEC, "Saved", 1, 1, 2, 1, 2);
     snap("settings");
+    ui_render_settings_screen(r, &cfg, SET_CODEC, "", 1, 1, 2, 2, 2);
+    snap("hdr-auto");
     cfg.auto_bitrate = true;
     ui_render_settings_screen(r, &cfg, SET_BITRATE, "Saved", 1, 1, AUTO_BITRATE, 1, 2);
     snap("auto");
@@ -444,7 +576,7 @@ int main(void)
     strcpy(l.message, "Scan and approve on your phone.   •   Preview only");
     char offline[192];
     snprintf(offline, sizeof(offline), "OFFLINE PREVIEW ONLY - NO ACCOUNT - NO SIGN IN %0128d", 0);
-    l.qr = make_qr(r, offline);
+    l.qr = library_qr(r, offline);
     l.working = true;
     home_screen(r, &cfg, &h, &l);
     snap("qr");
@@ -473,12 +605,17 @@ int main(void)
     }
     l.unavailable = false;
     l.count = 5;
+    l.installed_count = l.total = 5;
     l.signed_in = true;
     l.working = false;
     l.message[0] = 0;
     h.focus = GAMES;
     home_screen(r, &cfg, &h, &l);
     snap("games");
+    library_grid_render(r, &l, 2, NULL, 0);
+    snap("installed");
+    library_grid_render(r, &l, -1, "RACE", 39);
+    snap("search");
     SDL_Surface *bg = SDL_CreateRGBSurfaceWithFormat(0, 1712, 378, 32, SDL_PIXELFORMAT_RGBA32);
     SDL_FillRect(bg, NULL, SDL_MapRGBA(bg->format, 58, 118, 165, 255));
     for (int x = 0; x < 1712; x++) {

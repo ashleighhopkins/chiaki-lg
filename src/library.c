@@ -174,70 +174,115 @@ static int newest(const void *a, const void *b)
 {
     return strcmp(((const Game *)b)->date, ((const Game *)a)->date);
 }
-static bool collect(Worker *w, json_object *clients, json_object *history)
+static int alphabetical(const void *a, const void *b)
+{
+    const Game *left = a, *right = b;
+    int order = strcasecmp(left->title, right->title);
+    return order ? order : strcmp(left->id, right->id);
+}
+
+static bool valid_duid(const char *id)
+{
+    return strlen(id) == 64 && strspn(id, "0123456789abcdefABCDEF") == 64;
+}
+
+static json_object *console_device(Worker *w, json_object *clients)
 {
     json_object *devices = json_object_object_get(clients, "clients"), *device = NULL;
-    int matches = 0;
     for (size_t i = 0; i < count(devices); i++) {
         json_object *v = json_object_array_get_idx(devices, i);
-        if (strcmp(field(v, "platform"), "PS5"))
-            continue;
         const char *name = field(json_object_object_get(v, "device"), "name");
-        if (!w->name[0] || strcasecmp(w->name, name))
+        if (strcmp(field(v, "platform"), "PS5")) continue;
+        // Once linked by an unambiguous LAN name, never substitute another
+        // console on a name collision, even when that PS5 is unreachable.
+        if (w->duid[0]) {
+            if (strcasecmp(w->duid, field(v, "duid"))) continue;
+        } else if (!w->name[0] || strcasecmp(w->name, name))
             continue;
+        if (device) return NULL;
         device = v;
-        matches++;
     }
-    if (matches != 1)
-        return false;
-    COPY(w->duid, field(device, "duid"));
+    return device;
+}
+
+static json_object *installed_titles(json_object *device)
+{
     json_object *data = json_object_object_get(device, "systemData");
-    json_object *installed =
-        json_object_object_get(json_object_object_get(data, "installedTitles"), "titles");
+    return json_object_object_get(json_object_object_get(data, "installedTitles"), "titles");
+}
+
+static void game_details(Game *g, json_object *item)
+{
+    const char *name = field(item, "localizedName"), *image = field(item, "localizedImageUrl");
+    if (!*name) name = field(item, "name");
+    if (!*image) image = field(item, "imageUrl");
+    if (*name) COPY(g->title, name);
+    if (artwork_url(image)) COPY(g->url, image);
+}
+
+static bool collect(Worker *w, json_object *clients, json_object *history)
+{
+    json_object *device = console_device(w, clients);
+    json_object *installed = installed_titles(device);
     json_object *played = json_object_object_get(history, "titles");
-    if (!count(installed) || !count(played))
-        return false;
-    Game rows[50] = {0};
-    int used = 0;
-    for (size_t i = 0; i < count(played) && used < 50; i++) {
-        json_object *v = json_object_array_get_idx(played, i);
-        const char *id = field(v, "titleId"), *category = field(v, "category");
-        if (!*id || strlen(id) > 90 || strstr(category, "_app"))
-            continue;
-        for (size_t j = 0; j < count(installed); j++) {
-            json_object *t = json_object_array_get_idx(installed, j);
-            if (strcasecmp(id, field(t, "npTitleId")))
-                continue;
-            Game *g = rows + used;
-            const char *date = field(t, "lastAccessDateTime");
-            if (!*date)
-                date = field(v, "lastPlayedDateTime");
-            if (!*date)
-                break;
-            json_object *concept = json_object_object_get(t, "conceptId");
-            const char *cid = json_object_get_string(concept);
-            if (cid && strlen(cid) < sizeof(g->concept_id))
-                COPY(g->concept_id, cid);
-            COPY(g->date, date);
-            COPY(g->id, id);
-            size_t len = strlen(id);
-            if (len > 3 && !strcmp(id + len - 3, "_00"))
-                g->id[len - 3] = 0;
-            COPY(g->title, field(v, "localizedName"));
-            if (!g->title[0])
-                COPY(g->title, field(v, "name"));
-            COPY(g->url, field(v, "localizedImageUrl"));
-            if (!g->url[0])
-                COPY(g->url, field(v, "imageUrl"));
-            if (g->title[0])
-                used++;
+    if (!device || !json_object_is_type(installed, json_type_array) || w->rejected) return false;
+    // One bounded catalogue per profile. Only the visible page owns textures.
+    size_t capacity = SDL_min(count(installed), 4096u);
+    Game *catalog = calloc(capacity ? capacity : 1, sizeof(Game));
+    if (!catalog) return false;
+    Game recent[50] = {0};
+    int used = 0, recents = 0;
+    for (size_t i = 0; i < capacity; i++) {
+        json_object *t = json_object_array_get_idx(installed, i);
+        const char *id = field(t, "npTitleId");
+        size_t len = strlen(id);
+        if (!len || len >= sizeof(catalog->id)) continue;
+        Game *g = &catalog[used];
+        memset(g, 0, sizeof(*g));
+        COPY(g->id, id);
+        if (len > 3 && !strcmp(id + len - 3, "_00")) g->id[len - 3] = 0;
+        bool duplicate = false;
+        for (int j = 0; j < used; j++)
+            if (!strcasecmp(catalog[j].id, g->id)) duplicate = true;
+        if (duplicate) continue;
+        const char *cid = json_object_get_string(json_object_object_get(t, "conceptId"));
+        if (cid && strlen(cid) < sizeof(g->concept_id) && strspn(cid, "0123456789") == strlen(cid))
+            COPY(g->concept_id, cid);
+        COPY(g->date, field(t, "lastAccessDateTime"));
+        game_details(g, t);
+        bool app = strstr(field(t, "category"), "_app") != NULL;
+        for (size_t j = 0; j < count(played); j++) {
+            json_object *v = json_object_array_get_idx(played, j);
+            if (strcasecmp(id, field(v, "titleId"))) continue;
+            app |= strstr(field(v, "category"), "_app") != NULL;
+            game_details(g, v);
+            if (!g->date[0]) COPY(g->date, field(v, "lastPlayedDateTime"));
+            if (!app && j < 50 && g->date[0] && g->title[0])
+                recent[recents++] = *g;
             break;
         }
+        if (app) continue;
+        if (!g->title[0]) COPY(g->title, g->id);
+        used++;
     }
-    qsort(rows, used, sizeof(Game), newest);
+    qsort(recent, recents, sizeof(Game), newest);
+    qsort(catalog, used, sizeof(Game), alphabetical);
     SDL_LockMutex(w->lock);
-    w->count = SDL_min(used, GAME_LIMIT);
-    memcpy(w->games, rows, sizeof(Game) * w->count);
+    if (!w->duid[0] && valid_duid(field(device, "duid"))) {
+        COPY(w->duid, field(device, "duid"));
+        w->save_duid = true;
+    }
+    if (!w->name[0]) COPY(w->name, field(json_object_object_get(device, "device"), "name"));
+    free(w->catalog);
+    w->catalog = catalog;
+    w->installed_count = used;
+    w->installed = false;
+    w->filter[0] = 0;
+    w->page = 0;
+    w->total = SDL_min(recents, GAME_LIMIT);
+    w->count = w->recent_count = SDL_min(recents, GAME_LIMIT);
+    memcpy(w->recent, recent, sizeof(w->recent));
+    memcpy(w->games, w->recent, sizeof(w->games));
     SDL_UnlockMutex(w->lock);
     return true;
 }
@@ -299,7 +344,7 @@ static const char *media_url(json_object *list, const char *role)
     return "";
 }
 
-static SDL_Surface *banner(Worker *w, const char *concept_id, bool *with_logo)
+static json_object *concept_media(Worker *w, const char *concept_id)
 {
     if (!concept_id[0] || strlen(concept_id) > 24 ||
         strspn(concept_id, "0123456789") != strlen(concept_id))
@@ -325,6 +370,15 @@ static SDL_Surface *banner(Worker *w, const char *concept_id, bool *with_logo)
         json_object_put(doc);
         return NULL;
     }
+    json_object_get(concept);
+    json_object_put(doc);
+    return concept;
+}
+
+static SDL_Surface *banner(Worker *w, const char *concept_id, bool *with_logo)
+{
+    json_object *concept = concept_media(w, concept_id);
+    if (!concept) return NULL;
     json_object *media = json_object_object_get(concept, "media");
     json_object *product =
         json_object_object_get(json_object_object_get(concept, "defaultProduct"), "media");
@@ -344,7 +398,7 @@ static SDL_Surface *banner(Worker *w, const char *concept_id, bool *with_logo)
         SDL_FreeSurface(fg);
         SDL_FreeSurface(brand);
     }
-    json_object_put(doc);
+    json_object_put(concept);
     return s;
 }
 
@@ -457,9 +511,121 @@ static void portraits(Worker *w)
     json_object_put(root);
 }
 
+static bool contains(const char *text, const char *filter)
+{
+    size_t n = strlen(filter);
+    for (; *text; text++)
+        if (!strncasecmp(text, filter, n)) return true;
+    return false;
+}
+
+static bool matches(const Game *g, const char *filter)
+{
+    return !*filter || contains(g->title, filter) || contains(g->id, filter);
+}
+
+// Called with the worker idle or its lock held. Keep order fixed while
+// resolving missing titles so paging does not repeat or skip entries.
+static void select_page(Worker *w)
+{
+    Game *games = w->installed ? w->catalog : w->recent;
+    int n = w->installed ? w->installed_count : w->recent_count;
+    w->total = 0;
+    for (int i = 0; i < n; i++)
+        if (matches(&games[i], w->filter)) w->total++;
+    w->page = SDL_clamp(w->page, 0, SDL_max(w->total - 1, 0) / GAME_LIMIT);
+    int skip = w->page * GAME_LIMIT;
+    w->count = 0;
+    memset(w->games, 0, sizeof(w->games));
+    for (int i = 0; i < n && w->count < GAME_LIMIT; i++) {
+        if (!matches(&games[i], w->filter)) continue;
+        if (skip > 0) {
+            skip--;
+            continue;
+        }
+        w->games[w->count++] = games[i];
+    }
+}
+
+// Installed items with no game history can have only an NP title ID.
+// Use the same public, unauthenticated media query as the backdrop.
+static void load_details(Worker *w)
+{
+    int first = w->page * GAME_LIMIT;
+    int end = w->filter[0] ? w->installed_count : first + w->count;
+    bool changed = false;
+    for (int i = w->filter[0] ? 0 : first; i < end && !stopped(w); i++) {
+        Game *g = &w->catalog[i];
+        bool unnamed = !strcmp(g->title, g->id);
+        if (!g->concept_id[0] || (!unnamed && (g->url[0] || !matches(g, w->filter)))) continue;
+        json_object *concept = concept_media(w, g->concept_id);
+        if (!concept) continue;
+        json_object *product = json_object_object_get(concept, "defaultProduct");
+        const char *name = field(concept, "name");
+        if (!*name) name = field(product, "name");
+        if (unnamed && *name) COPY(g->title, name);
+        if (!g->url[0]) {
+            const char *image = media_url(json_object_object_get(concept, "media"), "MASTER");
+            if (!*image) image = media_url(json_object_object_get(product, "media"), "MASTER");
+            COPY(g->url, image);
+        }
+        json_object_put(concept);
+        changed = true;
+    }
+    if (changed && !stopped(w)) {
+        SDL_LockMutex(w->lock);
+        select_page(w);
+        SDL_UnlockMutex(w->lock);
+    }
+}
+
+// Keep recents tied to page one. Older pages only supply dates, category,
+// names and artwork for installed titles missing from that first page.
+static json_object *history_for(Worker *w, json_object *device)
+{
+    json_object *installed = installed_titles(device);
+    if (!count(installed)) return NULL;
+    json_object *history = NULL;
+    for (int page = 0; page < 10 && !stopped(w); page++) {
+        char url[160];
+        snprintf(url, sizeof(url),
+                 "https://m.np.playstation.com/api/gamelist/v2/users/me/titles?limit=50&offset=%d",
+                 page * 50);
+        json_object *result = get(w, url, NULL);
+        if (!result) break;
+        json_object *titles = json_object_object_get(result, "titles");
+        size_t received = count(titles);
+        if (!page)
+            history = result;
+        else {
+            json_object *list = json_object_object_get(history, "titles");
+            for (size_t j = 0; j < received && j < 50; j++)
+                json_object_array_add(list, json_object_get(json_object_array_get_idx(titles, j)));
+            json_object_put(result);
+        }
+        if (received != 50) break;
+        json_object *list = json_object_object_get(history, "titles");
+        size_t covered = 0;
+        for (size_t i = 0; i < count(installed); i++) {
+            const char *id = field(json_object_array_get_idx(installed, i), "npTitleId");
+            for (size_t j = 0; j < count(list); j++)
+                if (!strcasecmp(id, field(json_object_array_get_idx(list, j), "titleId"))) {
+                    covered++;
+                    break;
+                }
+        }
+        if (covered == count(installed)) break;
+    }
+    return history;
+}
+
 static int run(void *p)
 {
     Worker *w = p;
+    if (w->action == -5) {
+        if (w->installed) load_details(w);
+        goto covers;
+    }
     if (w->action == -2)
         discover(w);
     if (stopped(w) || !w->ps5)
@@ -497,21 +663,17 @@ static int run(void *p)
     }
     if (w->action == -2 || w->action == -3)
         portraits(w);
-    if (!w->name[0] && w->action != -2)
+    if (!w->duid[0] && !w->name[0] && w->action != -2)
         discover(w);
-    if (!w->name[0]) {
+    if (!w->duid[0] && !w->name[0]) {
         report(w, "Console unavailable. Use Play to connect locally.", "");
         goto done;
     }
     report(w, "Loading recently played games…", "");
     json_object *devices =
         get(w, NAV "clients?platform=PS5&includeFields=device,systemData&limit=10&offset=0", NULL);
-    json_object *history =
-        devices
-            ? get(w, "https://m.np.playstation.com/api/gamelist/v2/users/me/titles?limit=50&offset=0",
-                  NULL)
-            : NULL;
-    bool ok = history && collect(w, devices, history);
+    json_object *history = history_for(w, console_device(w, devices));
+    bool ok = collect(w, devices, history);
     json_object_put(devices);
     json_object_put(history);
     if (!ok) {
@@ -519,6 +681,7 @@ static int run(void *p)
         goto done;
     }
     report(w, w->count ? "" : "No recent games found on this console.", "");
+covers:
     SDL_AtomicSet(&w->downloading, 1);
     for (int i = 0; i < w->count && !stopped(w); i++) {
         SDL_Surface *s = fetch_art(w, i, w->games[i].url, COVER);
@@ -560,10 +723,13 @@ static json_object *profile(json_object *root, const char *account)
 }
 static bool store(Worker *w)
 {
-    if (!w->changed && !w->rejected && !(w->needs_name && w->online_id[0]))
+    if (!w->changed && !w->rejected && !w->save_duid && !(w->needs_name && w->online_id[0]))
         return true;
     json_object *root = json_object_from_file(w->path);
     json_object *entry = profile(root, w->account);
+    if (entry && w->save_duid && !w->rejected && valid_duid(w->duid) &&
+        !valid_duid(field(entry, "console_duid")) && !strcmp(w->host, field(root, "host")))
+        json_object_object_add(entry, "console_duid", json_object_new_string(w->duid));
     if (entry && w->needs_name && w->online_id[0] && !w->rejected && !*field(entry, "name"))
         json_object_object_add(entry, "name", json_object_new_string(w->online_id));
     if (entry && (w->changed || w->rejected)) {
@@ -594,24 +760,40 @@ static bool store(Worker *w)
     bool saved = entry && !config_save(w->path, root);
     json_object_put(root);
     if (saved)
-        w->changed = false;
+        w->changed = w->save_duid = false;
     return saved;
 }
+static void stop_covers(Worker *w)
+{
+    SDL_AtomicSet(&w->stop, 1);
+    SDL_WaitThread(w->thread, NULL);
+    w->thread = NULL;
+    SDL_AtomicSet(&w->stop, 0);
+    SDL_AtomicSet(&w->downloading, 0);
+}
+
 void library_request(Library *l, int game)
 {
     Worker *w = l->worker;
     if (!w)
         return;
     if (w->thread && game >= 0 && SDL_AtomicGet(&w->downloading)) {
-        if (game >= l->count || game >= w->count || strcmp(l->games[game].id, w->games[game].id))
-            return;
-        SDL_AtomicSet(&w->stop, 1);
-        SDL_WaitThread(w->thread, NULL);
-        w->thread = NULL;
-        SDL_AtomicSet(&w->stop, 0);
+        stop_covers(w);
+        // A filtered list may have gained matches while the UI was showing
+        // the previous page. Always honor the exact selection on screen.
+        if (game < l->count && w->action == -5) {
+            w->count = l->count;
+            memcpy(w->games, l->games, sizeof(w->games));
+            for (int i = 0; i < w->count; i++) w->games[i].cover = NULL;
+        }
     }
-    if (w->thread)
+    if (w->thread) return;
+    if (game >= 0 && (game >= l->count || game >= w->count ||
+                      strcmp(l->games[game].id, w->games[game].id))) {
+        l->working = l->loading_covers = false;
+        COPY(l->message, "Game list changed. Select the game again.");
         return;
+    }
     SDL_AtomicSet(&w->downloading, 0);
     if (l->unavailable && game != -2) {
         COPY(l->message, "QR sign-in unavailable in this build. Use local Play.");
@@ -621,7 +803,7 @@ void library_request(Library *l, int game)
         COPY(l->message, "Please wait before trying again.");
         return;
     }
-    if (game == -1 || game == -4 || w->refresh[0])
+    if (game == -1 || game == -4 || (game != -5 && w->refresh[0]))
         w->last_fetch = SDL_GetTicks();
     w->action = game;
     SDL_AtomicSet(&w->finished, 0);
@@ -631,9 +813,10 @@ void library_request(Library *l, int game)
            : (game == -1 || game == -4) ? "Preparing…"
                                         : "",
            "");
+    if (game == -5) SDL_AtomicSet(&w->downloading, 1);
     w->thread = SDL_CreateThread(run, "library", w);
     l->working = w->thread != NULL;
-    l->loading_covers = false;
+    l->loading_covers = l->working && game == -5;
     if (!l->working)
         COPY(l->message, "Could not start the library.");
 }
@@ -656,6 +839,10 @@ void library_open(Library *l, const AppConfig *cfg, const char *path)
     w->ps5 = cfg->ps5;
     json_object *root = json_object_from_file(path);
     json_object *entry = profile(root, w->account);
+    if (valid_duid(field(entry, "console_duid"))) {
+        COPY(w->duid, field(entry, "console_duid"));
+        COPY(l->duid, w->duid);
+    }
     w->needs_name = entry && !*field(entry, "name");
     if (*field(entry, "psn_session_v1")) {
         if (!restore_session(w, entry))
@@ -685,6 +872,42 @@ static void clear_games(Library *l)
     memset(l->games, 0, sizeof(l->games));
     l->count = 0;
 }
+static void page_state(Library *l, const Worker *w)
+{
+    l->installed_count = w->installed_count;
+    l->installed = w->installed;
+    l->page = w->page;
+    l->total = w->total;
+    COPY(l->filter, w->filter);
+}
+
+bool library_browse(Library *l, bool installed, int page, const char *filter)
+{
+    Worker *w = l->worker;
+    if (!w || l->unavailable) return false;
+    if (w->thread) {
+        if (!SDL_AtomicGet(&w->downloading)) return false;
+        stop_covers(w);
+    }
+    if (!w->catalog) return false;
+    for (int i = 0; i < GAME_LIMIT; i++) {
+        SDL_FreeSurface(w->art[i]);
+        w->art[i] = NULL;
+    }
+    SDL_FreeSurface(w->banner);
+    w->banner = NULL;
+    w->installed = installed;
+    w->page = page;
+    COPY(w->filter, filter ? filter : "");
+    select_page(w);
+    clear_games(l);
+    page_state(l, w);
+    l->count = w->count;
+    memcpy(l->games, w->games, sizeof(l->games));
+    library_request(l, -5);
+    return true;
+}
+
 void library_close(Library *l)
 {
     Worker *w = l->worker;
@@ -699,6 +922,7 @@ void library_close(Library *l)
         SDL_FreeSurface(w->banner);
         for (int i = 0; i < AVATAR_LIMIT; i++)
             SDL_FreeSurface(w->portraits[i]);
+        free(w->catalog);
         SDL_DestroyMutex(w->lock);
         OPENSSL_cleanse(w, sizeof(*w));
         free(w);
@@ -711,7 +935,7 @@ void library_close(Library *l)
     clear_games(l);
     memset(l, 0, sizeof(*l));
 }
-static SDL_Texture *make_qr(SDL_Renderer *r, const char *code)
+SDL_Texture *library_qr(SDL_Renderer *r, const char *code)
 {
     uint8_t temp[qrcodegen_BUFFER_LEN_FOR_VERSION(20)], qr[sizeof(temp)];
     if (!qrcodegen_encodeText(code, temp, qr, qrcodegen_Ecc_MEDIUM, 1, 20, qrcodegen_Mask_AUTO, true))
@@ -741,11 +965,13 @@ void library_update(Library *l, SDL_Renderer *r, AppConfig *cfg)
     COPY(l->message, w->message);
     COPY(l->state, w->state);
     COPY(l->console, w->name);
+    COPY(l->duid, w->duid);
+    page_state(l, w);
     if (strcmp(l->code, w->code)) {
         COPY(l->code, w->code);
         if (l->qr)
             SDL_DestroyTexture(l->qr);
-        l->qr = l->code[0] ? make_qr(r, l->code) : NULL;
+        l->qr = l->code[0] ? library_qr(r, l->code) : NULL;
     }
     bool changed = w->count != l->count;
     for (int i = 0; i < w->count; i++)
@@ -804,7 +1030,13 @@ void library_update(Library *l, SDL_Renderer *r, AppConfig *cfg)
     }
     if (w->rejected) {
         clear_games(l);
-        w->count = 0;
+        w->count = w->installed_count = w->recent_count = 0;
+        free(w->catalog);
+        w->catalog = NULL;
+        w->save_duid = false;
+        l->total = l->installed_count = l->page = 0;
+        l->installed = false;
+        l->filter[0] = 0;
         OPENSSL_cleanse(w->refresh, sizeof(w->refresh));
         OPENSSL_cleanse(w->access, sizeof(w->access));
         OPENSSL_cleanse(w->remote, sizeof(w->remote));

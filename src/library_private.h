@@ -28,6 +28,11 @@ typedef struct {
     bool with_logo;
     Uint32 expires, last_fetch, command_deadline;
     int delay_ms;
+    // Keep the sign-in library's existing Worker field offsets intact.
+    Game recent[GAME_LIMIT], *catalog;
+    int recent_count, installed_count, total, page;
+    bool installed, save_duid, adding;
+    char filter[64];
 } Worker;
 static inline const char *field(json_object *o, const char *key)
 {

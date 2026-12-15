@@ -158,6 +158,20 @@ static void on_mute_button(void *user)
                    chiaki_error_string(e), ok ? "ok" : "failed");
 }
 
+int mic_state(MicContext *m)
+{
+    if (!m) return -1;
+    pthread_mutex_lock(&m->mutex);
+    int result = m->connected && m->sender ? (m->muted ? 0 : 1) : -1;
+    pthread_mutex_unlock(&m->mutex);
+    return result;
+}
+
+void mic_toggle(MicContext *m)
+{
+    if (m) on_mute_button(m);
+}
+
 MicContext *mic_new(InputContext *input, ChiakiLog *log, bool start_unmuted)
 {
     MicContext *m = calloc(1, sizeof(*m));

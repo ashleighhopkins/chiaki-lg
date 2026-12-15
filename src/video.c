@@ -1,5 +1,7 @@
 #include "video.h"
 #include "stats.h"
+#include "hdr.h"
+#include "quality.h"
 #include "hevc_rps.h"
 #include <chiaki/session.h>
 #include <stdio.h>
@@ -7,7 +9,7 @@
 #include <string.h>
 
 /* Forward declaration — defined in main.c */
-extern void app_log(const char *fmt, ...);
+#include "app_log.h"
 // Set to true once we've received the first video sample.
 extern volatile bool g_have_video_frame;
 
@@ -30,10 +32,47 @@ struct VideoContext {
     int          codec;         // CHIAKI_CODEC_* negotiated in session init
     bool         use_h265;      // true for H.265 or H.265 HDR sessions
     bool         opened;
+    HdrSignal    signal;
+    atomic_bool  hdr_failed;
     uint64_t     frame_count;
     unsigned     loss_events;
     HevcRps      rps;           // H.265 RPS trimmer (keep=0 when off)
 };
+
+bool video_hdr_supported(void)
+{
+    SS4S_VideoCapabilities caps = {0};
+    return SS4S_GetVideoCapabilities(&caps) && (caps.codecs & SS4S_VIDEO_H265) &&
+           caps.hdr && (caps.colorSpace & SS4S_VIDEO_CAP_COLORSPACE_BT2020);
+}
+
+bool video_hdr_failed(const VideoContext *ctx)
+{
+    return ctx && atomic_load(&ctx->hdr_failed);
+}
+
+static bool update_hdr(VideoContext *ctx, const uint8_t *data, size_t size)
+{
+    if (ctx->codec != CHIAKI_CODEC_H265_HDR) return true;
+    if (video_hdr_failed(ctx)) return false;
+    if (!hdr_inspect(&ctx->signal, data, size, quality_dynamic_range())) return true;
+
+    const SS4S_VideoHDRInfo *info = ctx->signal.hdr10 ? &ctx->signal.info : NULL;
+    if (!SS4S_PlayerVideoSetHDRInfo(ctx->player, info)) {
+        // NDL marks HDR active even when the underlying call fails.
+        // Leave the attempted HDR state set for cleanup after session join.
+        app_log_always("[VIDEO] HDR metadata update failed, stopping playback\n");
+        atomic_store(&ctx->hdr_failed, true);
+        return false;
+    }
+    if (info)
+        app_log_always("[VIDEO] HDR10 accepted, VUI=%d/%d/%d MaxCLL=%d MaxFALL=%d\n",
+                info->colorPrimaries, info->transferCharacteristics, info->matrixCoefficients,
+                info->maxContentLightLevel, info->maxPicAverageLightLevel);
+    else
+        app_log_always("[VIDEO] HDR cleared, stream returned to SDR\n");
+    return true;
+}
 
 /* True if the Annex-B access unit contains an IDR (H.264) or IRAP (H.265) NAL. */
 static bool au_is_keyframe(const uint8_t *b, size_t n, bool h265)
@@ -54,13 +93,15 @@ VideoContext *video_init(SS4S_Player *player, int width, int height, int fps, in
     VideoContext *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
 
+    atomic_init(&ctx->hdr_failed, false);
     ctx->player = player;
     ctx->codec = chiaki_codec;
     ctx->use_h265 = (chiaki_codec == CHIAKI_CODEC_H265 || chiaki_codec == CHIAKI_CODEC_H265_HDR);
     hevc_rps_init(&ctx->rps, ctx->use_h265 ? hevc_rps_keep : 0);
 
     // Stats overlay format hint (also updated from callback codec)
-    stats_set_video_format(&g_stream_stats, width, height, fps, chiaki_codec);
+    stats_set_video_format(&g_stream_stats, width, height, fps,
+                           ctx->use_h265 ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264);
 
     SS4S_VideoInfo info = {
         .codec  = ctx->use_h265 ? SS4S_VIDEO_H265 : SS4S_VIDEO_H264,
@@ -90,6 +131,8 @@ VideoContext *video_init(SS4S_Player *player, int width, int height, int fps, in
 void video_fini(VideoContext *ctx)
 {
     if (!ctx) return;
+    if (ctx->signal.hdr10 && !SS4S_PlayerVideoSetHDRInfo(ctx->player, NULL))
+        app_log("[VIDEO] Failed to clear HDR before decoder close\n");
     if (ctx->opened) SS4S_PlayerVideoClose(ctx->player);
     if (ctx->rps.keep)
         app_log("[VIDEO] HEVC RPS trim: rewritten=%llu unchanged=%llu skipped=%llu last=%s\n",
@@ -111,12 +154,15 @@ bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool fr
     if ((frames_lost > 0 || frame_recovered) && ctx->loss_events++ < 20)
         app_log("[VIDEO] frames_lost=%d recovered=%d\n", (int)frames_lost, frame_recovered ? 1 : 0);
 
+    if (!update_hdr(ctx, buf, buf_size)) return false;
     const bool is_keyframe = au_is_keyframe(buf, buf_size, ctx->use_h265);
 
     // Update stats counters (callback thread)
     atomic_fetch_add_explicit(&g_stream_stats.video_bytes, (uint64_t)buf_size, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_stream_stats.video_frames, 1, memory_order_relaxed);
-    atomic_store_explicit(&g_stream_stats.video_codec, ctx->codec, memory_order_relaxed);
+    int codec = ctx->signal.hdr10 ? CHIAKI_CODEC_H265_HDR :
+                ctx->use_h265 ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
+    atomic_store_explicit(&g_stream_stats.video_codec, codec, memory_order_relaxed);
 
     SS4S_VideoFeedFlags flags =
         SS4S_VIDEO_FEED_DATA_FRAME_START |
@@ -151,7 +197,11 @@ bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool fr
     }
 
     // First successful feed → treat stream as "started" for UI purposes.
-    if (!g_have_video_frame)
+    if (!g_have_video_frame) {
+        QualityReading q = quality_read();
+        app_log_always("[VIDEO] First feed accepted: %ux%u %s\n", q.stream_width, q.stream_height,
+                       ctx->signal.hdr10 ? "HDR10" : "SDR");
         g_have_video_frame = true;
+    }
     return true;
 }

@@ -128,6 +128,7 @@ add_executable(chiaki-webos
     src/config.c
     src/config_import.c
     src/video.c
+    src/hdr.c
     src/hevc_rps.c
     src/audio.c
     src/input.c
@@ -139,9 +140,18 @@ add_executable(chiaki-webos
     src/paint.c
     src/art.c
     src/library.c
+    src/library_ui.c
+    src/consoles.c
+    src/setup_flow.c
+    src/pairing.c
+    src/internet.c
+    src/pairing_ui.c
     src/library_http.c
     src/session_store.c
     third-party/vendor/qrcodegen.c
+    src/stream_menu.c
+    src/couch.c
+    src/players.c
     src/stats.c
     src/quality.c
     src/quality_transport.c
@@ -154,6 +164,7 @@ set_target_properties(chiaki-webos PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
 )
 
+target_compile_definitions(chiaki-webos PRIVATE CHIAKI_ENABLE_COUCH=1)
 target_include_directories(chiaki-webos PRIVATE
     "${CMAKE_SOURCE_DIR}/third-party/vendor"
     src/
@@ -198,6 +209,9 @@ endif()
 
 target_link_options(chiaki-webos PRIVATE
     $<$<CONFIG:Release>:-s>
+    -Wl,--wrap=chiaki_log_hexdump
+    -Wl,--wrap=chiaki_log_hexdump_raw
+    -Wl,--wrap=chiaki_frame_processor_flush
     -Wl,--wrap=chiaki_video_receiver_av_packet
     -Wl,--wrap=chiaki_audio_receiver_av_packet
     -Wl,--wrap=chiaki_takion_send_congestion

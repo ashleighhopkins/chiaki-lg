@@ -52,3 +52,19 @@ void input_motion_reset(InputContext *ctx);
 // Handle SDL keyboard events from the TV remote only.
 // Gamepad buttons/axes are handled internally via direct evdev + EVIOCGRAB.
 void input_handle_event(SDL_Event *ev, InputContext *ctx, ChiakiSession *session);
+
+// Seats 0..3 remain stable when evdev nodes are compacted. Seat 0 is the host.
+// Attach a guest only after its join succeeds. NULL releases and detaches.
+bool input_seat_available(InputContext *ctx, int seat);
+bool input_set_seat_session(InputContext *ctx, int seat, ChiakiSession *session);
+void input_seat_lightbar(InputContext *ctx, int seat, uint8_t r, uint8_t g, uint8_t b);
+void input_seat_player_index(InputContext *ctx, int seat, int player_index);
+void input_seat_rumble(InputContext *ctx, int seat, uint8_t left, uint8_t right);
+void input_seat_triggers(InputContext *ctx, int seat, uint8_t type_left, const uint8_t left[10],
+                         uint8_t type_right, const uint8_t right[10]);
+
+// Percentages. Defaults 100, true, 0, 100.
+void input_set_tuning(InputContext *ctx, int vibration, bool triggers, int deadzone, int brightness);
+// Neutralize all seats and enable synthetic menu keys. Resume disables menu keys.
+#define INPUT_MENU_WINDOW UINT32_MAX
+void input_set_paused(InputContext *ctx, bool paused);

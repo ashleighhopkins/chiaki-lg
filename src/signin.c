@@ -17,3 +17,10 @@ bool renew(Worker *w)
     (void)w;
     return false;
 }
+
+char *remote_access(const char *refresh, char **replacement)
+{
+    (void)refresh;
+    *replacement = NULL;
+    return NULL;
+}

@@ -1,25 +1,6 @@
 #include "config.h"
+#include "consoles.h"
 #include <json-c/json.h>
-/* config_import.c — Auto-import chiaki-ng Windows/Linux settings export
- *
- * Workflow (TV-native):
- *   1. User copies chiaki-ng-Default.ini to the app directory on the TV:
- *        adb push chiaki-ng-Default.ini \
- *          /media/developer/apps/usr/palm/applications/org.homebrew.chiaki/
- *   2. On next launch, config_try_import_chiaki_ini() detects the INI and
- *      extracts all registration keys into config.json automatically.
- *   3. The INI file is renamed to *.imported so it is not re-processed
- *      automatically on next launch.
- *   4. If "host" was already set in config.json it is preserved.
- *      If not, the app shows the setup screen prompting for the PS5 IP only.
- *   5. If the user presses Import Config again, the *.imported file is
- *      used as a fallback — re-importing works without a fresh copy.
- *      Only CI_FILE_NOT_FOUND is returned if neither file exists.
- *
- * chiaki-ng stores keys as Qt @ByteArray(...) escapes.  We parse this format
- * with no external dependencies — plain C string scanning only.
- */
-
 #include "config_import.h"
 #include "app_log.h"
 
@@ -274,7 +255,7 @@ static void process_line(IniData *d, const char *section,
  * ══════════════════════════════════════════════════════════════════════════════ */
 ChiakiImportResult config_try_import_chiaki_ini(
     const char *ini_path,
-    const char *config_path)
+    const char *config_path, const char *new_host)
 {
     /* ── Does the INI file exist?  Try original, then .imported fallback ──── */
     char imported_path[512];
@@ -371,15 +352,17 @@ ChiakiImportResult config_try_import_chiaki_ini(
     char ps5_mac[32] = "";
 
     int rk_len = parse_qt_bytearray(d.rp_regist_key, raw, sizeof(raw));
-    if (rk_len < 0)
+    if (rk_len < 1 || rk_len > 16)
     {
         app_log_always("[IMPORT] ERROR: rp_regist_key is not a valid @ByteArray\n");
         return CI_PARSE_ERROR;
     }
-    b64_encode(raw, (size_t)rk_len, registered_key_b64);
+    memset(raw + rk_len, 0, 16 - rk_len);
+    rk_len = 16;
+    b64_encode(raw, 16, registered_key_b64);
 
     int rpk_len = parse_qt_bytearray(d.rp_key, raw, sizeof(raw));
-    if (rpk_len < 0)
+    if (rpk_len != 16)
     {
         app_log_always("[IMPORT] ERROR: rp_key is not a valid @ByteArray\n");
         return CI_PARSE_ERROR;
@@ -402,33 +385,50 @@ ChiakiImportResult config_try_import_chiaki_ini(
     /* ── Preserve host and video settings from any existing config.json ───── */
     struct json_object *root = json_object_from_file(config_path);
     if (!root) return CI_WRITE_ERROR;
-    const char *host = json_object_get_string(json_object_object_get(root, "host"));
+    const char *host = new_host && *new_host ? new_host :
+        json_object_get_string(json_object_object_get(root, "host"));
     bool has_host = host && host[0];
     const char *old = json_object_get_string(json_object_object_get(root, "psn_account_id"));
-    bool same = old && !strcmp(old, d.psn_account_id);
-    if (!same) {
-        json_object_object_del(root, "psn_refresh_token");
-        json_object_object_del(root,"psn_session_v1");
-        json_object_object_del(root, "library_token");
-        json_object_object_del(root, "library_access");
-        json_object_object_del(root, "library_until");
-        json_object_object_del(root, "name");
+    const char *old_mac = json_object_get_string(json_object_object_get(root, "ps5_mac"));
+    bool registered = old && old[0];
+    if (registered && has_host && ps5_mac[0] && rk_len == 16 && rpk_len == 16) {
+        PairingResult reg = {.console.ps5=ps5, .rp_key_type=d.rp_key_type};
+        if (strlen(host) >= sizeof(reg.console.host)) { json_object_put(root); return CI_PARSE_ERROR; }
+        strcpy(reg.console.host, host);
+        strcpy(reg.console.mac, ps5_mac);
+        strcpy(reg.registered_key_b64, registered_key_b64);
+        strcpy(reg.rp_key_b64, rp_key_b64);
+        json_object_put(root);
+        json_object *session = json_object_new_object();
+        if (d.psn_refresh_token[0])
+            json_object_object_add(session,"psn_refresh_token",json_object_new_string(d.psn_refresh_token));
+        bool saved = consoles_pair(config_path,&reg,d.psn_account_id,NULL,session);
+        json_object_put(session);
+        if (!saved) return CI_WRITE_ERROR;
+    } else {
+        if (registered && (strcmp(old, d.psn_account_id) ||
+            (ps5_mac[0] && old_mac && *old_mac && strcasecmp(old_mac, ps5_mac)))) {
+            json_object_put(root);
+            return CI_PARSE_ERROR;
+        }
+        if (new_host && *new_host) json_object_object_add(root,"host",json_object_new_string(new_host));
+        json_object_object_add(root,"ps5",json_object_new_boolean(ps5));
+        json_object_object_add(root,"psn_account_id",json_object_new_string(d.psn_account_id));
+        json_object_object_add(root,"registered_key",json_object_new_string(registered_key_b64));
+        json_object_object_add(root,"rp_key",json_object_new_string(rp_key_b64));
+        json_object_object_add(root,"rp_key_type",json_object_new_int(d.rp_key_type));
+        if (!registered) {
+            json_object_object_add(root,"video_bitrate",json_object_new_int(d.bitrate>=2000&&d.bitrate<=100000?d.bitrate:15000));
+            json_object_object_add(root,"video_codec",json_object_new_string(d.codec[0]?d.codec:(ps5?"h265":"h264")));
+            json_object_object_add(root,"wakeup",json_object_new_boolean(ps5_mac[0]!=0));
+            json_object_object_add(root,"sleep_on_exit",json_object_new_boolean(d.sleep_on_exit));
+        }
+        if (*ps5_mac) json_object_object_add(root,"ps5_mac",json_object_new_string(ps5_mac));
+        if (d.psn_refresh_token[0]) json_object_object_add(root,"psn_refresh_token",json_object_new_string(d.psn_refresh_token));
+        int rc=config_save(config_path,root);
+        json_object_put(root);
+        if (rc) return CI_WRITE_ERROR;
     }
-    json_object_object_add(root, "ps5", json_object_new_boolean(ps5));
-    json_object_object_add(root, "psn_account_id", json_object_new_string(d.psn_account_id));
-    json_object_object_add(root, "registered_key", json_object_new_string(registered_key_b64));
-    json_object_object_add(root, "rp_key", json_object_new_string(rp_key_b64));
-    json_object_object_add(root, "rp_key_type", json_object_new_int(d.rp_key_type));
-    json_object_object_add(root, "video_bitrate", json_object_new_int(d.bitrate >= 2000 && d.bitrate <= 100000 ? d.bitrate : 15000));
-    json_object_object_add(root, "video_codec", json_object_new_string(d.codec[0] ? d.codec : (ps5 ? "h265" : "h264")));
-    json_object_object_add(root, "ps5_mac", json_object_new_string(ps5_mac));
-    json_object_object_add(root, "wakeup", json_object_new_boolean(ps5_mac[0] != 0));
-    json_object_object_add(root, "sleep_on_exit", json_object_new_boolean(d.sleep_on_exit));
-    if (d.psn_refresh_token[0])
-        json_object_object_add(root, "psn_refresh_token", json_object_new_string(d.psn_refresh_token));
-    int rc = config_save(config_path, root);
-    json_object_put(root);
-    if (rc) return CI_WRITE_ERROR;
 
     /* ── Rename INI so we don't re-import on next auto-launch ────────────── */
     if (from_original)
