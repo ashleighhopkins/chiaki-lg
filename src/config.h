@@ -1,8 +1,19 @@
 #pragma once
 #include <stdbool.h>
 
+// One PSN user registered with the console.
+typedef struct {
+    char    *name;
+    char    *psn_account_id_b64;
+    char    *registered_key_b64;
+    char    *rp_key_b64;
+    int      rp_key_type;
+    char    *psn_refresh_token; // PSN cloud wakeup for this user only (optional)
+} AppProfile;
+
 typedef struct {
     char    *host;
+    // Keys of the selected profile; they point into profiles[profile].
     char    *psn_account_id_b64;
     char    *registered_key_b64;
     char    *rp_key_b64;
@@ -33,8 +44,13 @@ typedef struct {
     int      log_level;         // ChiakiLogLevel bitmask (chiaki/log.h)
     // PSN cloud wakeup — needed when PS5 ignores local UDP wakeup (port 987).
     // Copy from: %APPDATA%\Roaming\Chiaki\Chiaki.conf  →  psn_refresh_token = v3.xxxxx
-    char    *psn_refresh_token; // long-lived OAuth2 refresh token (optional)
+    char    *psn_refresh_token; // selected profile's long-lived OAuth2 refresh token (optional)
+    AppProfile *profiles;       // [0] = the top-level keys, then the "profiles" array
+    int      profile_count;
+    int      profile;           // selected profile
 } AppConfig;
 
 int  config_load(AppConfig *cfg, const char *path);
 void config_free(AppConfig *cfg);
+// Select a profile (out of range = the first one) and point the key fields at it.
+void config_use_profile(AppConfig *cfg, int profile);

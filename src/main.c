@@ -1921,8 +1921,10 @@ int main(int argc, char *argv[])
         SDL_RenderClear(g_renderer);
         SDL_RenderPresent(g_renderer);
         SDL_SetWindowSize(g_window, cfg.video_width, cfg.video_height);
+        input_set_menu_keys(input_ctx, true);   // the pad stays grabbed after a stream
         UIResult ui_result = ui_run_registration(g_renderer, &cfg, config_path, &chiaki_log,
                                                  notice[0] ? notice : NULL);
+        input_set_menu_keys(input_ctx, false);
 
         // Back to transparent so NDL plane shows through during stream
         SDL_SetRenderDrawBlendMode(g_renderer, SDL_BLENDMODE_NONE);
@@ -1957,6 +1959,7 @@ int main(int argc, char *argv[])
             g_input_ctx = input_ctx;
         }
 
+        app_log_always("[APP] Profile %d of %d\n", cfg.profile + 1, cfg.profile_count);
         if (run_stream(&cfg, &chiaki_log, input_ctx, &stats_overlay, notice, sizeof(notice)) == USER_EXIT)
             break;
     }

@@ -35,6 +35,22 @@ static bool json_get_bool(struct json_object *obj, const char *key, bool def)
     return json_object_get_boolean(val);
 }
 
+static void profile_load(AppProfile *p, struct json_object *obj)
+{
+    p->name               = json_get_str(obj, "name");
+    p->psn_account_id_b64 = json_get_str(obj, "psn_account_id");
+    p->registered_key_b64 = json_get_str(obj, "registered_key");
+    p->rp_key_b64         = json_get_str(obj, "rp_key");
+    p->rp_key_type        = json_get_int(obj, "rp_key_type", 0);
+
+    // PSN cloud wakeup token — treat empty string as not set
+    p->psn_refresh_token  = json_get_str(obj, "psn_refresh_token");
+    if (p->psn_refresh_token && !p->psn_refresh_token[0]) {
+        free(p->psn_refresh_token);
+        p->psn_refresh_token = NULL;
+    }
+}
+
 static int config_write_defaults(const char *path)
 {
     char dir[256];
@@ -92,11 +108,26 @@ int config_load(AppConfig *cfg, const char *path)
     }
 
     cfg->host               = json_get_str(root, "host");
-    cfg->psn_account_id_b64 = json_get_str(root, "psn_account_id");
-    cfg->registered_key_b64 = json_get_str(root, "registered_key");
-    cfg->rp_key_b64         = json_get_str(root, "rp_key");
 
-    cfg->rp_key_type      = json_get_int(root,  "rp_key_type",      0);
+    // Profiles: the top-level keys first, then each entry of "profiles"
+    struct json_object *list = NULL;
+    size_t extra = 0;
+    if (json_object_object_get_ex(root, "profiles", &list) &&
+        json_object_is_type(list, json_type_array))
+        extra = json_object_array_length(list);
+    cfg->profiles = calloc(1 + extra, sizeof(*cfg->profiles));
+    if (!cfg->profiles) {
+        json_object_put(root);
+        return -1;
+    }
+    profile_load(&cfg->profiles[cfg->profile_count++], root);
+    for (size_t i = 0; i < extra; i++) {
+        struct json_object *entry = json_object_array_get_idx(list, i);
+        if (json_object_is_type(entry, json_type_object))
+            profile_load(&cfg->profiles[cfg->profile_count++], entry);
+    }
+    config_use_profile(cfg, 0);
+
     cfg->video_width      = json_get_int(root,  "video_width",      1920);
     cfg->video_height     = json_get_int(root,  "video_height",     1080);
     cfg->video_fps        = json_get_int(root,  "video_fps",        60);
@@ -160,13 +191,6 @@ int config_load(AppConfig *cfg, const char *path)
         cfg->ss4s_module = strdup("auto");
     }
 
-    // PSN cloud wakeup token — treat empty string as not set
-    cfg->psn_refresh_token = json_get_str(root, "psn_refresh_token");
-    if (cfg->psn_refresh_token && !cfg->psn_refresh_token[0]) {
-        free(cfg->psn_refresh_token);
-        cfg->psn_refresh_token = NULL;
-    }
-
     if (cfg->wakeup && (!cfg->host || !cfg->host[0])) {
         fprintf(stderr, "[CONFIG] Warning: wakeup=true but host not set — wakeup disabled\n");
         cfg->wakeup = false;
@@ -175,27 +199,45 @@ int config_load(AppConfig *cfg, const char *path)
     json_object_put(root);
 
     fprintf(stderr, "[CONFIG] Loaded: host=%s ps5=%d %dx%d@%dfps %dkbps "
-            "wakeup=%d psn_wakeup=%s sleep_on_exit=%d auto_connect=%d/%dms hevc_rps_keep=%d enable_dualsense=%d dualsense_haptics=%d dualsense_mic=%d log_level=0x%x\n",
+            "wakeup=%d psn_wakeup=%s profiles=%d sleep_on_exit=%d auto_connect=%d/%dms hevc_rps_keep=%d enable_dualsense=%d dualsense_haptics=%d dualsense_mic=%d log_level=0x%x\n",
             cfg->host ? cfg->host : "(null)", cfg->ps5,
             cfg->video_width, cfg->video_height,
             cfg->video_fps, cfg->video_bitrate,
             cfg->wakeup,
-            cfg->psn_refresh_token ? "YES" : "NO",
+            cfg->psn_refresh_token ? "YES" : "NO", cfg->profile_count,
             cfg->sleep_on_exit, cfg->auto_connect, cfg->auto_connect_delay_ms,
             cfg->hevc_rps_keep, cfg->enable_dualsense, cfg->dualsense_haptics, cfg->dualsense_mic,
             cfg->log_level);
     return 0;
 }
 
+void config_use_profile(AppConfig *cfg, int profile)
+{
+    if (!cfg->profile_count) return;
+    if (profile < 0 || profile >= cfg->profile_count) profile = 0;
+    const AppProfile *p = &cfg->profiles[profile];
+    cfg->profile            = profile;
+    cfg->psn_account_id_b64 = p->psn_account_id_b64;
+    cfg->registered_key_b64 = p->registered_key_b64;
+    cfg->rp_key_b64         = p->rp_key_b64;
+    cfg->rp_key_type        = p->rp_key_type;
+    cfg->psn_refresh_token  = p->psn_refresh_token;
+}
+
 void config_free(AppConfig *cfg)
 {
     free(cfg->host);
-    free(cfg->psn_account_id_b64);
-    free(cfg->registered_key_b64);
-    free(cfg->rp_key_b64);
+    for (int i = 0; i < cfg->profile_count; i++) {
+        AppProfile *p = &cfg->profiles[i];
+        free(p->name);
+        free(p->psn_account_id_b64);
+        free(p->registered_key_b64);
+        free(p->rp_key_b64);
+        free(p->psn_refresh_token);
+    }
+    free(cfg->profiles);
     free(cfg->ps5_mac);
     free(cfg->ss4s_module);
     free(cfg->video_codec);
-    free(cfg->psn_refresh_token);
     memset(cfg, 0, sizeof(*cfg));
 }

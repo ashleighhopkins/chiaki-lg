@@ -417,9 +417,23 @@ static void draw_input_box(SDL_Renderer *r, int x, int y, int w, int h,
     }
 }
 
+/* ── Profile list ───────────────────────────────────────────────────────── */
+
+#define PROFILE_FOCUS     20   /* focus of the first profile row */
+#define PROFILE_ROWS_MAX  4    /* rows shown at a time */
+
+static const char *profile_name(const AppConfig *cfg, int i, char *buf, size_t len)
+{
+    const char *name = cfg->profiles[i].name;
+    if (name && name[0]) snprintf(buf, len, "%s", name);
+    else                 snprintf(buf, len, "Profile %d", i + 1);
+    return buf;
+}
+
 /* ── Setup screen ───────────────────────────────────────────────────────── */
 
-static void render_setup_screen(SDL_Renderer *r, const char *status,
+static void render_setup_screen(SDL_Renderer *r, const AppConfig *cfg,
+                                const char *status,
                                 const char *ip, int focus,
                                 const char *msg,
                                 bool has_keys,
@@ -609,7 +623,15 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
 
         char ip_line[80];
         snprintf(ip_line, sizeof(ip_line), "PS5 IP address:     %s", ip ? ip : "?");
-        draw_text(r, ix, iy, ip_line, 2); iy += 40;
+        draw_text(r, ix, iy, ip_line, 2); iy += 24;
+
+        if (cfg->profile_count > 1) {
+            char name[40], line[64];
+            snprintf(line, sizeof(line), "Profile:            %s",
+                     profile_name(cfg, cfg->profile, name, sizeof(name)));
+            draw_text(r, ix, iy, line, 2); iy += 24;
+        }
+        iy += 16;
 
         set_color(r, COL_TEXT_DIM);
         draw_text(r, ix, iy, "Press  Connect  to begin streaming.", 2); iy += 22;
@@ -663,6 +685,35 @@ static void render_setup_screen(SDL_Renderer *r, const char *status,
         draw_button(r, rx, done_y, done_w, KH, "Done", (focus == 15), true);
 
     } else {
+        /* ── Profile list ───────────────────────────────────────────────── */
+        int n = cfg->profile_count;
+        if (n > 1) {
+            set_color(r, COL_TEXT_DIM);
+            draw_text(r, rx, ry, "PROFILE", 2);
+            ry += 26;
+
+            int anchor = (focus >= PROFILE_FOCUS && focus < PROFILE_FOCUS + n)
+                       ? focus - PROFILE_FOCUS : cfg->profile;
+            int first = 0;
+            if (n > PROFILE_ROWS_MAX) {
+                first = anchor - (PROFILE_ROWS_MAX - 1);
+                if (first < 0) first = 0;
+            }
+            for (int i = first; i < n && i < first + PROFILE_ROWS_MAX; i++) {
+                char name[40];
+                const int row_h = 52;
+                draw_button(r, rx, ry, rw, row_h, profile_name(cfg, i, name, sizeof(name)),
+                            focus == PROFILE_FOCUS + i, true);
+                if (i == cfg->profile) {
+                    /* Selected profile: dot at the left */
+                    set_color(r, COL_SUCCESS);
+                    fill_rounded_rect(r, rx + 20, ry + row_h / 2 - 8, 16, 16, 8);
+                }
+                ry += row_h + 8;
+            }
+            ry += 12;
+        }
+
         /* ── Main action buttons ────────────────────────────────────────── */
         int btn_h = 80;
         int btn_w = (rw - 20) / 2;
@@ -1331,8 +1382,10 @@ static bool ui_write_settings_json(const char *config_path, const AppConfig *cfg
 static void ui_reload_cfg(AppConfig *cfg, const char *config_path)
 {
     if (!cfg) return;
+    int profile = cfg->profile;
     config_free(cfg);
     (void)config_load(cfg, config_path);
+    config_use_profile(cfg, profile);
 }
 
 static void ui_build_ini_path(const char *config_path, char *out, size_t outlen)
@@ -1474,6 +1527,7 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                              const char *config_path, ChiakiLog *log, const char *notice)
 {
     (void)log;
+    if (!cfg) return UI_RESULT_ERROR;
 
     /* Pre-fill IP from config */
     char ip[64] = {0};
@@ -1554,8 +1608,11 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                             focus = 10; /* "0" key */
                         }
                     } else {
-                        if (focus == 13 || focus == 14) focus = 0;
+                        int last = PROFILE_FOCUS + cfg->profile_count - 1;
+                        if (focus == 13 || focus == 14)  focus = cfg->profile_count > 1 ? last : 0;
                         else if (focus == 16)            focus = 13;
+                        else if (focus == PROFILE_FOCUS) focus = 0;
+                        else if (focus > PROFILE_FOCUS && focus <= last) focus--;
                     }
                 } else if (sym == SDLK_DOWN) {
                     if (editing) {
@@ -1565,8 +1622,11 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                             else          focus += 3;
                         }
                     } else {
-                        if (focus == 0)               focus = 13;
+                        int last = PROFILE_FOCUS + cfg->profile_count - 1;
+                        if (focus == 0)               focus = cfg->profile_count > 1 ? PROFILE_FOCUS : 13;
                         else if (focus == 13 || focus == 14) focus = 16;
+                        else if (focus >= PROFILE_FOCUS && focus < last) focus++;
+                        else if (focus == last)       focus = 14;
                     }
                 } else if (sym == SDLK_LEFT) {
                     if (editing) {
@@ -1626,6 +1686,11 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
                         editing = false; focus = 0;
                     } else if (!editing && focus == 0) {
                         editing = true; focus = 1;
+                    } else if (!editing && focus >= PROFILE_FOCUS &&
+                               focus < PROFILE_FOCUS + cfg->profile_count) {
+                        config_use_profile(cfg, focus - PROFILE_FOCUS);
+                        app_log("[UI] Profile %d selected\n", cfg->profile + 1);
+                        if (ui_has_keys(cfg) && ui_valid_ipv4(ip)) focus = 14;
                     } else if (!editing && focus == 13) {
                         /* Import Config */
                         if (!ui_valid_ipv4(ip)) {
@@ -1740,7 +1805,7 @@ UIResult ui_run_registration(SDL_Renderer *renderer, AppConfig *cfg,
             }
         }
 
-        render_setup_screen(renderer, status, ip, focus, msg,
+        render_setup_screen(renderer, cfg, status, ip, focus, msg,
                              has_keys, can_import, can_connect, editing);
         SDL_RenderPresent(renderer);
         SDL_Delay(16);
