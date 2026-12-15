@@ -159,6 +159,7 @@ int config_load(AppConfig *cfg, const char *path)
     cfg->vibration = json_get_int(root, "vibration", 100);
     cfg->deadzone = json_get_int(root, "stick_deadzone", 0);
     cfg->brightness = json_get_int(root, "lightbar_brightness", 100);
+    cfg->touchpad_click_only = json_get_bool(root, "touchpad_click_only", false);
     cfg->trigger_effects = json_get_bool(root, "trigger_effects", true);
     if (cfg->vibration < 0 || cfg->vibration > 100) cfg->vibration = 100;
     if (cfg->deadzone < 0 || cfg->deadzone > 30) cfg->deadzone = 0;

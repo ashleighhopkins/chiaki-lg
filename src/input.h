@@ -64,7 +64,8 @@ void input_seat_triggers(InputContext *ctx, int seat, uint8_t type_left, const u
                          uint8_t type_right, const uint8_t right[10]);
 
 // Percentages. Defaults 100, true, 0, 100.
-void input_set_tuning(InputContext *ctx, int vibration, bool triggers, int deadzone, int brightness);
+void input_set_tuning(InputContext *ctx, int vibration, bool triggers, int deadzone, int brightness,
+                      bool touchpad_click_only);
 // Neutralize all seats and enable synthetic menu keys. Resume disables menu keys.
 #define INPUT_MENU_WINDOW UINT32_MAX
 void input_set_paused(InputContext *ctx, bool paused);

@@ -461,6 +461,11 @@ static void check_panel(void)
     stream();
     stream_menu_render(r, &m, &cfg, &o);
     snap("tuning");
+    assert(!cfg.touchpad_click_only);
+    assert(stream_menu_pointer(&m, 1250, 590, true) == SDLK_RETURN && m.row == 4);
+    assert(stream_menu_key(&m, &cfg, SDLK_RETURN, false) == MENU_ADJUST && cfg.touchpad_click_only);
+    assert(stream_menu_key(&m, &cfg, SDLK_LEFT, false) == MENU_ADJUST && !cfg.touchpad_click_only);
+    assert(stream_menu_pointer(&m, 1250, 680, true) == SDLK_RETURN && m.row == 5);
     assert(stream_menu_key(&m, &cfg, SDLK_ESCAPE, false) == MENU_SAVE);
     m.dirty = false;
     stream_menu_key(&m, &cfg, SDLK_DOWN, false);

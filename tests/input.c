@@ -34,7 +34,7 @@ ChiakiErrorCode chiaki_session_set_couch_state(ChiakiSession *s, uint8_t pad, Ch
 static void check_feedback(InputContext *ctx)
 {
     int pipes[2][2];
-    input_set_tuning(ctx, 50, true, 0, 25);
+    input_set_tuning(ctx, 50, true, 0, 25, false);
     for (int i = 0; i < 2; ++i) {
         assert(!pipe(pipes[i]));
         assert(fcntl(pipes[i][0], F_SETFL, O_NONBLOCK) == 0);
@@ -58,7 +58,7 @@ static void check_feedback(InputContext *ctx)
     input_set_triggers(ctx, 1, params, 2, params);
     assert(read(pipes[0][0], rep, sizeof(rep)) == sizeof(rep));
     assert(rep[3 + DS5_TRIGGER_LEFT] == 1 && rep[3 + DS5_TRIGGER_RIGHT] == 2);
-    input_set_tuning(ctx, 50, false, 0, 25);
+    input_set_tuning(ctx, 50, false, 0, 25, false);
     assert(read(pipes[0][0], rep, sizeof(rep)) == sizeof(rep));
     assert(rep[3 + DS5_TRIGGER_LEFT] == DS5_TRIGGER_MODE_OFF);
     input_set_triggers(ctx, 1, params, 2, params);
@@ -133,11 +133,25 @@ int main(void)
     c.seats[0].state.left_x = 2000;
     publish_locked(&c, 0);
     assert(last[0].buttons == CHIAKI_CONTROLLER_BUTTON_CROSS && last[0].left_x == 2000);
-    input_set_tuning(&c, -1, false, 10, 150);
+    input_set_tuning(&c, -1, false, 10, 150, false);
     assert(!last[0].left_x && !c.triggers && !c.vibration && c.brightness == 100);
     c.seats[0].state.left_x = 15000;
     publish_locked(&c, 0);
     assert(last[0].left_x == 15000);
+    c.seats[0].state.buttons = 0;
+    c.seats[0].state.touches[0].id = 7;
+    c.seats[0].state.touches[1].id = 8;
+    publish_locked(&c, 0);
+    assert(!last[0].buttons && last[0].touches[0].id == 7);
+    input_set_tuning(&c, 0, false, 10, 100, true);
+    assert(!last[0].buttons && last[0].touches[0].id < 0 && last[0].touches[1].id < 0);
+    c.seats[0].state.buttons = CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+    publish_locked(&c, 0);
+    assert(last[0].buttons == CHIAKI_CONTROLLER_BUTTON_TOUCHPAD && last[0].touches[0].id < 0);
+    c.seats[0].state.buttons = 0;
+    publish_locked(&c, 0);
+    assert(!last[0].buttons && c.seats[0].state.touches[1].id == 8);
+    chiaki_controller_state_set_idle(&c.seats[0].state);
     check_feedback(&c);
 #ifdef CHIAKI_ENABLE_COUCH
     assert(input_set_seat_session(&c, 1, NULL));

@@ -170,6 +170,7 @@ struct InputContext {
     uint32_t remote;
     bool paused;
     int vibration, brightness, deadzone;
+    bool touchpad_click_only;
     bool triggers, have_light[MAX_GAMEPADS];
     uint8_t light[MAX_GAMEPADS][3];
     pthread_mutex_t       out_mutex;     // hidraw fds, sequence, last trigger state
@@ -312,6 +313,9 @@ static void publish_locked(InputContext *ctx, int index)
     }
 #endif
     if (!index) snap.buttons |= ctx->remote;
+    // Keep the physical button independent of contacts, including on guest pads.
+    if (ctx->touchpad_click_only)
+        for (int i = 0; i < TOUCH_SLOTS; ++i) snap.touches[i].id = -1;
     send_locked(ctx, index, &snap);
 }
 
@@ -1780,7 +1784,8 @@ void input_set_menu_keys(InputContext *ctx, bool on)
 
 static int percent(int v) { return v < 0 ? 0 : v > 100 ? 100 : v; }
 
-void input_set_tuning(InputContext *ctx, int vibration, bool triggers, int deadzone, int brightness)
+void input_set_tuning(InputContext *ctx, int vibration, bool triggers, int deadzone, int brightness,
+                      bool touchpad_click_only)
 {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->state_mutex);
@@ -1790,6 +1795,7 @@ void input_set_tuning(InputContext *ctx, int vibration, bool triggers, int deadz
     bool relight = ctx->brightness != percent(brightness);
     ctx->vibration = percent(vibration);
     ctx->deadzone = percent(deadzone);
+    ctx->touchpad_click_only = touchpad_click_only;
     ctx->brightness = percent(brightness);
     ctx->triggers = triggers;
     if (relight)

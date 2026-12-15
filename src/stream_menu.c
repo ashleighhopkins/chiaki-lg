@@ -47,7 +47,7 @@ StreamCommand stream_menu_key(StreamMenu *m, AppConfig *cfg, SDL_Keycode key, bo
         return ok ? MENU_STATS : MENU_NONE;
     int dy = (key == SDLK_DOWN) - (key == SDLK_UP);
     if (dy) {
-        int max = m->page == MENU_ROOT ? ROWS - 1 : m->page == MENU_PAD ? 4 : 2;
+        int max = m->page == MENU_ROOT ? ROWS - 1 : m->page == MENU_PAD ? 5 : 2;
         int row = m->row + dy;
         while (row >= 0 && row <= max && m->page == MENU_ROOT && !visible(m, row))
             row += dy;
@@ -56,13 +56,15 @@ StreamCommand stream_menu_key(StreamMenu *m, AppConfig *cfg, SDL_Keycode key, bo
         return MENU_NONE;
     }
     if (m->page == MENU_PAD) {
-        if (m->row == 4)
+        if (m->row == 5)
             return ok ? leave_page(m) : MENU_NONE;
         int dir = (key == SDLK_RIGHT) - (key == SDLK_LEFT);
         if (!dir && !ok)
             return MENU_NONE;
         if (m->row == 1)
             cfg->trigger_effects = !cfg->trigger_effects;
+        else if (m->row == 4)
+            cfg->touchpad_click_only = !cfg->touchpad_click_only;
         else {
             int *value = m->row == 0   ? &cfg->vibration
                          : m->row == 2 ? &cfg->deadzone
@@ -204,19 +206,22 @@ void stream_menu_render(SDL_Renderer *r, const StreamMenu *m, const AppConfig *c
         }
     } else if (m->page == MENU_PAD) {
         const char *names[] = {"Vibration", "Adaptive triggers", "Stick dead zone", "Lightbar",
-                               "Return"};
-        int vals[] = {cfg->vibration, 0, cfg->deadzone, cfg->brightness, 0};
-        for (int i = 0; i < 5; i++) {
+                               "Touchpad", "Return"};
+        int vals[] = {cfg->vibration, 0, cfg->deadzone, cfg->brightness, 0, 0};
+        for (int i = 0; i < 6; i++) {
             char v[24];
             snprintf(v, sizeof(v), "%d%%", vals[i]);
             option(r, x, y, w, names[i],
-                   i == 4   ? NULL
+                   i == 5   ? NULL
+                   : i == 4 ? (cfg->touchpad_click_only ? "Click only" : "Full")
                    : i == 1 ? (cfg->trigger_effects ? "On" : "Off")
                             : v,
                    i == m->row);
             y += 88;
         }
-        label(r, x, y + 30, w, 25, MUTED, "← →   Adjust       Back   Save and return");
+        label(r, x, y + 30, w, 25, MUTED,
+              m->row == 4 ? "Click only ignores taps and swipes on all pads."
+                          : "← →   Adjust       Back   Save and return");
     } else if (m->page == MENU_END) {
         const char *choices[] = {"Cancel", "Disconnect and leave console on",
                                  "Disconnect and enter rest mode"};
@@ -249,7 +254,7 @@ SDL_Keycode stream_menu_pointer(StreamMenu *m, int x, int y, bool click)
         if (i == ROWS)
             return SDLK_UNKNOWN;
         row = i;
-    } else if (row >= (m->page == MENU_PAD ? 5 : 3))
+    } else if (row >= (m->page == MENU_PAD ? 6 : 3))
         return SDLK_UNKNOWN;
     m->row = row;
     if (!click)

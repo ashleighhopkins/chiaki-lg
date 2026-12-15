@@ -1325,7 +1325,8 @@ static UserAction prompt_login_pin(InputContext *input_ctx, bool incorrect)
 
 static void apply_controller(InputContext *input, const AppConfig *cfg)
 {
-    input_set_tuning(input, cfg->vibration, cfg->trigger_effects, cfg->deadzone, cfg->brightness);
+    input_set_tuning(input, cfg->vibration, cfg->trigger_effects, cfg->deadzone, cfg->brightness,
+                     cfg->touchpad_click_only);
 }
 
 static void save_controller(StreamMenu *menu, const AppConfig *cfg, const char *path)
@@ -1334,6 +1335,7 @@ static void save_controller(StreamMenu *menu, const AppConfig *cfg, const char *
     struct json_object *root = json_object_from_file(path);
     if (root) {
         json_object_object_add(root, "vibration", json_object_new_int(cfg->vibration));
+        json_object_object_add(root, "touchpad_click_only", json_object_new_boolean(cfg->touchpad_click_only));
         json_object_object_add(root, "trigger_effects", json_object_new_boolean(cfg->trigger_effects));
         json_object_object_add(root, "stick_deadzone", json_object_new_int(cfg->deadzone));
         json_object_object_add(root, "lightbar_brightness", json_object_new_int(cfg->brightness));
