@@ -369,7 +369,6 @@ static char *psn_refresh_access_token(const char *refresh_token)
         token += 3;
         app_log_always("[PSN] Stripped 'v3.' prefix from refresh token\n");
     }
-    app_log_always("[PSN] Refresh token: %.8s... (len=%zu)\n", token, strlen(token));
 
     char *enc_token = curl_easy_escape(curl, token, 0);
     char *enc_scope = curl_easy_escape(curl, PSN_SCOPE, 0);
@@ -403,7 +402,7 @@ static char *psn_refresh_access_token(const char *refresh_token)
     }
     app_log_always("[PSN] Token endpoint HTTP %ld (%zu bytes)\n", http_code, resp.len);
     if (http_code != 200) {
-        app_log_always("[PSN] Token refresh failed: %.512s\n", resp.buf ? resp.buf : "");
+        app_log_always("[PSN] Token refresh failed\n");
         free(resp.buf);
         return NULL;
     }
@@ -454,8 +453,7 @@ static char *psn_list_devices(const char *access_token)
         free(resp.buf);
         return NULL;
     }
-    app_log_always("[PSN] list_devices HTTP %ld (%zu bytes): %.1024s\n",
-            http_code, resp.len, resp.buf ? resp.buf : "");
+    app_log_always("[PSN] list_devices HTTP %ld (%zu bytes)\n", http_code, resp.len);
 
     if (http_code != 200 || !resp.buf) {
         free(resp.buf);
@@ -518,7 +516,7 @@ static char *psn_list_devices(const char *access_token)
     free(resp.buf);
 
     if (duid)
-        app_log_always("[PSN] Selected device duid=%s\n", duid);
+        app_log_always("[PSN] Selected a device\n");
     else
         app_log_always("[PSN] No suitable device found\n");
     return duid;
@@ -628,8 +626,6 @@ static char *psn_create_session(const char *access_token, const char *account_id
         "}]}]}",
         push_uuid);
 
-    app_log_always("[PSN] Session create body: %s\n", body);
-
     CurlBuf resp = {0};
     curl_easy_setopt(curl, CURLOPT_URL, PSN_SESSION_URL);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -648,8 +644,7 @@ static char *psn_create_session(const char *access_token, const char *account_id
         free(resp.buf);
         return NULL;
     }
-    app_log_always("[PSN] Session create HTTP %ld (%zu bytes): %.1024s\n",
-            http_code, resp.len, resp.buf ? resp.buf : "");
+    app_log_always("[PSN] Session create HTTP %ld (%zu bytes)\n", http_code, resp.len);
 
     if (http_code < 200 || http_code >= 300 || !resp.buf) {
         free(resp.buf);
@@ -686,9 +681,7 @@ static char *psn_create_session(const char *access_token, const char *account_id
     free(resp.buf);
 
     if (session_id)
-        app_log_always("[PSN] Session created: %s\n", session_id);
-        if (out_member_device_uid && *out_member_device_uid)
-            app_log_always("[PSN] Session member deviceUniqueId: %s\n", *out_member_device_uid);
+        app_log_always("[PSN] Session created\n");
     else
         app_log_always("[PSN] Could not parse sessionId from response\n");
     return session_id;
@@ -733,8 +726,6 @@ static bool psn_start_session(const char *access_token,
         curl_easy_cleanup(curl);
         return false;
     }
-    app_log_always("[PSN] data1=%s data2=%s\n", data1_b64, data2_b64);
-
     char initial_params[1024];
     snprintf(initial_params, sizeof(initial_params),
             "{\\\"accountId\\\":%s,"
@@ -761,8 +752,6 @@ static bool psn_start_session(const char *access_token,
             "}",
             duid, initial_params);
 
-    app_log_always("[PSN] Session command body: %s\n", body);
-
     CurlBuf resp = {0};
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -777,11 +766,7 @@ static bool psn_start_session(const char *access_token,
     if (rc != CURLE_OK)
         app_log_always("[PSN] Session command curl error: %s\n", curl_easy_strerror(rc));
 
-    if (resp.buf && resp.len)
-        app_log_always("[PSN] Session command HTTP %ld (%zu bytes): %s\n",
-                       http_code, resp.len, resp.buf);
-    else
-        app_log_always("[PSN] Session command HTTP %ld (0 bytes)\n", http_code);
+    app_log_always("[PSN] Session command HTTP %ld (%zu bytes)\n", http_code, resp.len);
 
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);
@@ -835,7 +820,6 @@ static void do_psn_wakeup(AppConfig *cfg, ChiakiLog *log)
         do_wakeup(cfg, log);
         return;
     }
-    app_log_always("[PSN] Account ID: %s\n", account_id);
 
     // Step 1: Refresh access token
     char *access_token = psn_refresh_access_token(cfg->psn_refresh_token);
@@ -857,7 +841,6 @@ static void do_psn_wakeup(AppConfig *cfg, ChiakiLog *log)
     // Step 3: Generate our client device UID
     char client_duid[128];
     psn_make_client_duid(client_duid, sizeof(client_duid));
-    app_log_always("[PSN] Client duid: %s\n", client_duid);
 
     // Step 4: Create Remote Play session on PSN
     char *session_id = psn_create_session(access_token, account_id, client_duid, NULL);
